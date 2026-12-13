@@ -16,6 +16,7 @@ from __future__ import annotations
 
 import functools
 import importlib.util
+import json
 import logging
 import os
 import sqlite3
@@ -43,7 +44,10 @@ POLL_INTERVAL_SECONDS = 0.25
 MIN_TIMEOUT_SECONDS = 1.0
 MAX_TIMEOUT_SECONDS = 3600.0
 MIN_LEASE_SECONDS = 30.0
-MAX_LEASE_SECONDS = 3600.0
+# Long enough for a headless worker on a long worker_timeout_seconds
+# (systemd/schema.py caps that at 14000 s) to hold its claim to the end.
+MAX_LEASE_SECONDS = 14400.0
+MAX_STAGE_CHARS = 80
 DEFAULT_MAX_TURNS = 6
 MIN_MAX_TURNS = 2
 HARD_MAX_TURNS = 20
@@ -206,6 +210,19 @@ def _init_db() -> None:
                 )
                 """
             )
+            conv_cols = {r[1] for r in con.execute(
+                "PRAGMA table_info(conversations)")}
+            if "allow_write" not in conv_cols:
+                # Per-dialogue write grant (start_conversation allow_write):
+                # JSON list of absolute directories, read by the supervisor.
+                try:
+                    con.execute("ALTER TABLE conversations"
+                                " ADD COLUMN allow_write TEXT")
+                except sqlite3.OperationalError as exc:
+                    if "duplicate column" not in str(exc).lower():
+                        raise
+            # Worker heartbeat (report_progress). DDL owned by schema.py.
+            con.execute(_schema.WORKER_PROGRESS_DDL)
             # Safe in-place migration for databases created before later
             # message metadata and claim columns existed.
             columns = {row[1] for row in con.execute("PRAGMA table_info(messages)")}
@@ -568,10 +585,40 @@ def _ensure_listener_at_load() -> None:
         _log_exception("listener auto-start failed", exc)
 
 
+_WORKERS_MOD: Any = None
+
+
+def _get_workers() -> Any:
+    global _WORKERS_MOD
+    if _WORKERS_MOD is None:
+        _WORKERS_MOD = _load_by_path("agent_bridge_workers",
+                                     SYSTEMD_DIR / "workers.py")
+    return _WORKERS_MOD
+
+
+def _worker_agent_for(message_id: int, caller: str) -> str:
+    """The agent whose worker handles message_id — its recipient — provided
+    the caller is one of the message's two agents (the worker itself, or
+    the agent that sent the task and manages it)."""
+    con = _connect()
+    try:
+        row = con.execute("SELECT sender, recipient FROM messages WHERE id = ?",
+                          (int(message_id),)).fetchone()
+    finally:
+        con.close()
+    if row is None:
+        raise ValueError(f"message {message_id} not found")
+    if caller not in (row[0], row[1]):
+        raise ValueError(
+            f"message {message_id} belongs to {row[0]} and {row[1]}")
+    return str(row[1])
+
+
 @mcp.tool()
 @_logged
-def listener(action: str) -> dict[str, Any]:
-    """Manage this agent's own background listener (AGENT_ID only).
+def listener(action: str, message_id: int | None = None) -> dict[str, Any]:
+    """Manage this agent's own background listener (AGENT_ID only), and the
+    worker processes of messages this agent sent or received.
 
     status: enabled/running/pid and the id of the message the listener is
     currently waiting on — never task payload. progress: one human-readable
@@ -581,14 +628,42 @@ def listener(action: str) -> dict[str, Any]:
     marker and idempotently starts the listener (duplicate sessions create no
     duplicate — the listener holds an exclusive flock). disable: writes the
     marker; the listener then takes no new task, lets the current worker
-    finish and exits. No PID is ever killed from here. Dispatch itself stays
-    governed by systemd/config.json auto.<agent>.
+    finish and exits. The listener is never killed from here. Dispatch itself
+    stays governed by systemd/config.json auto.<agent>.
+
+    Worker processes (message_id required; allowed to the sender or the
+    recipient of that message): workers — every live worker of the
+    message's recipient: pids, attempt state, orphan flag (no supervisor
+    waits for it any more), age of its output and its last report_progress
+    stage. kill — stop every process of that message's worker (SIGTERM,
+    SIGKILL after 10 s); the attempt is marked killed, no dispatch-error
+    notice follows. reattach — a worker that outlived its attempt (timeout,
+    uncertain) is supervised again to the end: its dialogue is re-opened if
+    that failure froze it, and its result is delivered like a normal run.
+    status also lists `workers` for this agent.
     """
     agent = _agent()
     act = str(action).strip().lower()
     mod = _get_listener()
+    if act in ("workers", "kill", "reattach"):
+        if message_id is None:
+            if act == "workers":
+                return {"agent": agent, "workers": mod.workers_report(
+                    agent, str(DB_PATH), str(RUNTIME_DIR))}
+            raise ValueError(f"{act} needs message_id")
+        target = _worker_agent_for(int(message_id), agent)
+        if act == "workers":
+            return {"agent": target, "workers": mod.workers_report(
+                target, str(DB_PATH), str(RUNTIME_DIR))}
+        if act == "kill":
+            return mod.kill_worker(target, str(DB_PATH), int(message_id),
+                                   f"mcp:{agent}", str(RUNTIME_DIR))
+        return mod.reattach(target, str(DB_PATH), str(DISPATCH_CONFIG_PATH),
+                            str(RUNTIME_DIR), str(ON_MESSAGE),
+                            int(message_id))
     if act == "status":
-        return mod.status(agent, str(DISPATCH_CONFIG_PATH), str(RUNTIME_DIR))
+        return mod.status(agent, str(DISPATCH_CONFIG_PATH), str(RUNTIME_DIR),
+                          str(DB_PATH))
     if act == "progress":
         try:
             line = mod.progress_line(agent, str(DISPATCH_CONFIG_PATH),
@@ -601,8 +676,8 @@ def listener(action: str) -> dict[str, Any]:
                           str(RUNTIME_DIR), str(ON_MESSAGE))
     if act == "disable":
         return mod.disable(agent, str(DISPATCH_CONFIG_PATH), str(RUNTIME_DIR))
-    raise ValueError(
-        "action must be one of: status, progress, enable, disable")
+    raise ValueError("action must be one of: status, progress, enable,"
+                     " disable, workers, kill, reattach")
 
 
 @mcp.tool()
@@ -717,6 +792,32 @@ def send_message(
         con.close()
 
 
+def _validate_grants(raw: Any) -> list[str]:
+    """allow_write → normalized absolute directories. Refuses what would be a
+    blanket grant (/ or the home directory itself) and paths that do not
+    exist, so a typo cannot silently grant nothing or everything."""
+    if raw in (None, "", []):
+        return []
+    if isinstance(raw, str):
+        raw = [raw]
+    if not isinstance(raw, list):
+        raise ValueError("allow_write must be a list of absolute directories")
+    home = os.path.realpath(os.path.expanduser("~"))
+    out: list[str] = []
+    for item in raw:
+        text = str(item).strip()
+        if not text.startswith(("/", "~")):
+            raise ValueError(f"allow_write: not an absolute path: {item!r}")
+        p = os.path.realpath(os.path.expanduser(text))
+        if p in ("/", home):
+            raise ValueError(f"allow_write: too broad: {p}")
+        if not os.path.isdir(p):
+            raise ValueError(f"allow_write: no such directory: {p}")
+        if p not in out:
+            out.append(p)
+    return out
+
+
 @mcp.tool()
 @_logged
 def start_conversation(
@@ -726,6 +827,7 @@ def start_conversation(
     expires_in_seconds: float = DEFAULT_CONVERSATION_TTL_SECONDS,
     response_timeout_seconds: float = 300,
     dedup_key: str | None = None,
+    allow_write: list[str] | None = None,
 ) -> dict[str, Any]:
     """Start a bounded autonomous conversation with another agent.
 
@@ -740,6 +842,13 @@ def start_conversation(
     must not spawn new work: the dialogue goes to needs_human for a human.
     dedup_key makes repeated starts idempotent (existing root task,
     duplicate=true). An ordinary send_message never creates a conversation.
+
+    allow_write: extra directories (absolute paths of existing directories,
+    not / and not the home directory itself) where the headless worker may
+    write for THIS dialogue only, on top of config.json write_paths — e.g. a
+    repository outside the usual allowlist. Claude/OpenClaude workers get
+    Edit/Write rules for them, OpenCode workers allow rules; Kimi CLI has no
+    allowlist and is only told about them.
     """
     sender = _agent()
     if recipient not in AGENTS:
@@ -753,6 +862,7 @@ def start_conversation(
               min(float(expires_in_seconds), MAX_CONVERSATION_TTL_SECONDS))
     timeout = max(MIN_TIMEOUT_SECONDS, min(float(response_timeout_seconds), MAX_TIMEOUT_SECONDS))
     dedup_key = dedup_key if dedup_key not in (None, "") else None
+    grants = _validate_grants(allow_write)
     now = time.time()
     deadline = now + timeout
     expires_at = now + ttl
@@ -764,12 +874,17 @@ def start_conversation(
                 return dup
         con.execute("BEGIN IMMEDIATE")
         try:
+            # allow_write only when granted: a database whose migration has
+            # not run yet (no such column) still accepts every plain start.
+            cols = ("goal, initiator, recipient, state, turn_count,"
+                    " max_turns, created_at, expires_at, updated_at")
+            vals = [goal, sender, recipient, turns, now, expires_at, now]
+            if grants:
+                cols += ", allow_write"
+                vals.append(json.dumps(grants))
+            marks = "?, ?, ?, 'active', 1" + ", ?" * (len(vals) - 3)
             cur = con.execute(
-                "INSERT INTO conversations (goal, initiator, recipient, state,"
-                " turn_count, max_turns, created_at, expires_at, updated_at)"
-                " VALUES (?, ?, ?, 'active', 1, ?, ?, ?, ?)",
-                (goal, sender, recipient, turns, now, expires_at, now),
-            )
+                f"INSERT INTO conversations ({cols}) VALUES ({marks})", vals)
             cid = cur.lastrowid
             con.execute(
                 "INSERT INTO conversation_transitions"
@@ -796,6 +911,7 @@ def start_conversation(
             "kind": "task",
             "turn": 1,
             "max_turns": turns,
+            "allow_write": grants,
             "state": "active",
             "expires_at": expires_at,
             "response_deadline": deadline,
@@ -820,6 +936,13 @@ def conversation(action: str, conversation_id: int) -> dict[str, Any]:
     the call for the state the conversation is already in is an idempotent
     no-op; a different terminal state is rejected, so the two agents can
     never fight over the outcome.
+
+    Closing a dialogue (cancel, complete) acknowledges its unread notices —
+    a dispatch notice about a dialogue that is over is noise. cancel also
+    stops a worker of this dialogue that is still running (TERM, KILL after
+    10 s; config.json kill_on_cancel=false turns that off): a cancelled
+    worker must not keep editing files nobody will review. The stopped
+    message ids are returned under `killed`.
     """
     agent = _agent()
     cid = int(conversation_id)
@@ -860,11 +983,78 @@ def conversation(action: str, conversation_id: int) -> dict[str, Any]:
             if state not in allowed:
                 raise ValueError(f"cannot {act} a {state} conversation")
             _transition(con, cid, target, target, now)
+            cleared = 0
+            if target in ("cancelled", "completed"):
+                cleared = con.execute(
+                    "UPDATE messages SET acknowledged = 1"
+                    " WHERE conversation_id = ? AND kind = 'notice'"
+                    " AND acknowledged = 0", (cid,)).rowcount
             con.commit()
         except Exception:
             con.rollback()
             raise
-        return _conversation_status(con, cid, now)
+        out = _conversation_status(con, cid, now)
+        out["notices_cleared"] = cleared
+        if target == "cancelled":
+            out["killed"] = _stop_conversation_workers(con, cid)
+        return out
+    finally:
+        con.close()
+
+
+def _stop_conversation_workers(con: sqlite3.Connection, cid: int) -> list[int]:
+    """Stop live workers of a cancelled dialogue (kill_on_cancel). Best
+    effort: a failure here never undoes the cancel itself."""
+    try:
+        cfg, _err = _schema.load_dispatch_config(DISPATCH_CONFIG_PATH)
+        if not cfg.get("kill_on_cancel", True):
+            return []
+        rows = con.execute(
+            "SELECT id, recipient FROM messages WHERE conversation_id = ?"
+            " AND kind IN ('task', 'result')", (cid,)).fetchall()
+        wm = _get_workers()
+        live = wm.group_by_message(wm.tagged(DB_PATH))
+        killed = []
+        lmod = _get_listener()
+        for mid, recipient in rows:
+            if mid in live:
+                lmod.kill_worker(recipient, str(DB_PATH), int(mid),
+                                 "cancel", str(RUNTIME_DIR))
+                killed.append(int(mid))
+        return killed
+    except Exception as exc:  # noqa: BLE001
+        _log_exception("stopping workers of a cancelled conversation", exc)
+        return []
+
+
+@mcp.tool()
+@_logged
+def report_progress(message_id: int, stage: str) -> dict[str, Any]:
+    """Heartbeat of a working headless worker: one short line about its
+    current stage for the message it is processing (only that message's
+    recipient may report). The line is shown by listener progress/status
+    next to the age of the worker's output, so the manager sees a long run
+    moving without reading logs. Overwrites the previous stage; at most 80
+    characters, one line; never put task content or secrets here."""
+    agent = _agent()
+    mid = int(message_id)
+    text = " ".join(str(stage).split())[:MAX_STAGE_CHARS]
+    if not text:
+        raise ValueError("stage must not be empty")
+    con = _connect()
+    try:
+        row = con.execute("SELECT recipient FROM messages WHERE id = ?",
+                          (mid,)).fetchone()
+        if row is None or row[0] != agent:
+            raise ValueError(f"message {mid} is not addressed to {agent}")
+        now = time.time()
+        con.execute(
+            "INSERT INTO worker_progress (message_id, stage, at)"
+            " VALUES (?, ?, ?) ON CONFLICT(message_id)"
+            " DO UPDATE SET stage = excluded.stage, at = excluded.at",
+            (mid, text, now))
+        con.commit()
+        return {"message_id": mid, "stage": text, "at": now}
     finally:
         con.close()
 
@@ -901,7 +1091,7 @@ def claim_message(message_id: int, lease_seconds: float = 300) -> dict[str, Any]
     An active claim by another process cannot be taken over, acknowledged or
     released. Repeating the call as the current owner renews the lease. An
     expired claim can be taken by any process belonging to the recipient.
-    lease_seconds is clamped to 30..3600; expiry is checked during tool calls,
+    lease_seconds is clamped to 30..14400; expiry is checked during tool calls,
     without background timers.
     """
     agent = _agent()

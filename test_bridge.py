@@ -118,9 +118,9 @@ async def main() -> None:
         assert tools == [
             "claim_message", "conversation", "listener", "manager",
             "mark_read", "receive_messages", "release_message",
-            "send_message", "start_conversation",
+            "report_progress", "send_message", "start_conversation",
         ], tools
-        print("1. exactly nine tools exposed:", tools)
+        print("1. exactly ten tools exposed:", tools)
 
         r = await call(kimi, "send_message", recipient="claude", text="hello claude")
         m1 = r["message_id"]
@@ -232,7 +232,9 @@ async def main() -> None:
                              lease_seconds=99999)
         assert renewed["claimed"] is True
         assert renewed["claim_expires_at"] > won["claim_expires_at"]
-        assert abs((renewed["claim_expires_at"] - before) - 3600) < 5
+        # Lease cap 14400 s: long enough for a headless worker on a long
+        # worker_timeout_seconds (systemd/schema.py) to keep its claim.
+        assert abs((renewed["claim_expires_at"] - before) - 14400) < 5
         released = await call(owner, "release_message", message_id=claim_id)
         assert released["released"] is True
         repeated = await call(owner, "release_message", message_id=claim_id)
@@ -246,7 +248,7 @@ async def main() -> None:
                                   lease_seconds=0)
         assert second_claim["claimed"] is True
         assert 29 <= second_claim["claim_expires_at"] - before <= 31
-        print("11. owner renews lease (3600s cap), releases; peer claims (30s floor)")
+        print("11. owner renews lease (14400s cap), releases; peer claims (30s floor)")
 
         con = sqlite3.connect(DB)
         con.execute("UPDATE messages SET claim_expires_at = ? WHERE id = ?",

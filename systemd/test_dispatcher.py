@@ -189,6 +189,24 @@ if mode == "crash":
     sys.exit(7)
 if mode == "silent0":
     sys.exit(0)
+def envelope(text):
+    # The final JSON line a `--output-format json` client prints when done.
+    import json as _json
+    print(_json.dumps({"type": "result", "subtype": "success",
+                       "is_error": False, "num_turns": 7, "result": text},
+                      ensure_ascii=False), flush=True)
+if mode == "escape":
+    # A helper that leaves the worker's session and process group, like a
+    # real client's MCP server or shell tool can: killpg never reaches it.
+    p = subprocess.Popen([sys.executable, "-c", "import time; time.sleep(300)"],
+                         start_new_session=True)
+    with open(os.environ["FAKE_CHILD_PID"], "w", encoding="utf-8") as f:
+        f.write(str(p.pid))
+    time.sleep(120)
+    sys.exit(0)
+if mode == "envelope_silent":
+    envelope(os.environ.get("FAKE_ENVELOPE_TEXT", "итог без протокола"))
+    sys.exit(0)
 if mode == "sleep":
     if os.environ.get("FAKE_CHILD_PID"):
         p = subprocess.Popen(["sleep", "60"])
@@ -260,13 +278,18 @@ if cid is not None and mkind == "result" and mode.startswith("review"):
     con.execute("UPDATE messages SET acknowledged=1 WHERE id=?", (mid,))
     con.commit()
     sys.exit(0)
-text = "готово" if mode == "success" else "blocked: тест-причина"
+if os.environ.get("FAKE_WRITE"):
+    with open(os.environ["FAKE_WRITE"], "a", encoding="utf-8") as f:
+        f.write("worker edit\n")
+ok_mode = mode in ("success", "hang_after_result")
+text = "готово" if ok_mode else "blocked: тест-причина"
+text = os.environ.get("FAKE_REPORT", text)
 # blocked_alt_key: the same honest stop, but filed under the worker's own
 # "<prefix>:<id>:blocked" key instead of the prescribed ':result' — exactly
 # what the real headless worker did on live task 27.
 key = "blocked" if mode == "blocked_alt_key" else "result"
 send("result", text, "%s:%d:%s" % (prefix, mid, key))
-if mode == "success":
+if ok_mode:
     con.execute("UPDATE messages SET acknowledged=1 WHERE id=?", (mid,))
 else:
     con.execute(
@@ -274,6 +297,11 @@ else:
         (mid,),
     )
 con.commit()
+if mode == "hang_after_result":
+    # Protocol done and the final answer printed — then the client never
+    # exits (an MCP child keeps it alive).
+    envelope("готово")
+    time.sleep(120)
 sys.exit(0)
 ''', encoding="utf-8")
 
@@ -525,7 +553,7 @@ def notice_row(db: Path, mid: int, prefix: str = "cclocal"):
 
 def sup_run(d: Path, db: Path, cfg: Path, *flags: str, mode: str = "success",
             agent: str = "claude", child: Path | None = None,
-            argv_out: Path | None = None, wtimeout: str = "2",
+            argv_out: Path | None = None, wtimeout: str | None = "2",
             extra_env: dict | None = None,
             claude_launcher: Path | None = None,
             opencode_launcher: Path | None = None) -> subprocess.CompletedProcess:
@@ -550,8 +578,9 @@ def sup_run(d: Path, db: Path, cfg: Path, *flags: str, mode: str = "success",
            "--prompt-template", str(PROMPT),
            "--claude-launcher", str(claude_launcher or FAKE_CLAUDE_LAUNCHER),
            "--kimi-launcher", str(FAKE_KIMI_LAUNCHER),
-           "--opencode-launcher", str(opencode_launcher or FAKE_CLAUDE_LAUNCHER),
-           "--worker-timeout", wtimeout]
+           "--opencode-launcher", str(opencode_launcher or FAKE_CLAUDE_LAUNCHER)]
+    if wtimeout is not None:  # None: the limit comes from config.json
+        cmd += ["--worker-timeout", wtimeout]
     return subprocess.run(cmd, capture_output=True, text=True, timeout=60,
                           env=env)
 
@@ -2102,9 +2131,12 @@ def test_44_schema_ensure_preserves_existing_rows(d: Path):
                 "PRAGMA table_info(dispatch_attempts)").fetchall()]
         finally:
             con.close()
+        # The original columns keep their order; later columns are only
+        # ever appended (changed_files, note — schema.DISPATCH_ATTEMPTS_EXTRA).
         check("canonical column shape kept",
               cols == ["message_id", "state", "started_at", "finished_at",
-                       "pid", "exit_code", "error_kind"], str(cols))
+                       "pid", "exit_code", "error_kind",
+                       "changed_files", "note"], str(cols))
         check("both attempt rows present",
               q1(db, "SELECT COUNT(*) FROM dispatch_attempts")[0] == 2)
     finally:
@@ -3674,6 +3706,621 @@ def test_82_opencode_dispatch(d: Path):
           ["auto"] is False and off.exists())
 
 
+# ------------------------------------------------- workers: TODO-mcp §1–§6
+
+def _load_workers_mod():
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("t_workers",
+                                                  HERE / "workers.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    return mod
+
+
+def cfg_doc(d: Path, **extra) -> Path:
+    """config.json with claude automated plus arbitrary extra keys."""
+    cfg = d / "config.json"
+    doc = {"auto": {"claude": True, "kimi": False}}
+    doc.update(extra)
+    cfg.write_text(json.dumps(doc), encoding="utf-8")
+    return cfg
+
+
+def fake_orphan(db: Path, agent: str, mid: int, script: str = "",
+                env: dict | None = None) -> subprocess.Popen:
+    """A process that looks exactly like a worker of message `mid` to the
+    bridge: it carries the worker tag. `script` runs before it sleeps."""
+    wm = _load_workers_mod()
+    e = dict(os.environ if env is None else env)
+    e[wm.TAG_ENV] = wm.tag_value(db, agent, mid)
+    code = "import time, os, sys, sqlite3\n" + script + "\ntime.sleep(300)\n"
+    return subprocess.Popen([PY, "-c", code], env=e,
+                            stdin=subprocess.DEVNULL,
+                            stdout=subprocess.DEVNULL,
+                            stderr=subprocess.DEVNULL,
+                            start_new_session=True)
+
+
+def proc_running(pid: int) -> bool:
+    """Alive and not a zombie (os.kill alone counts zombies as alive)."""
+    try:
+        st = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+        return st[0] not in ("Z", "X")
+    except (OSError, IndexError):
+        return False
+
+
+def reap(*procs) -> None:
+    for p in procs:
+        if p is not None and p.poll() is None:
+            p.kill()
+        if p is not None:
+            try:
+                p.wait(timeout=5)
+            except subprocess.TimeoutExpired:
+                pass
+
+
+def test_83_config_worker_keys(d: Path):
+    sm = _load_schema_mod()
+    cfg, err = sm.load_dispatch_config(d / "absent.json")
+    check("defaults: 3300 s for everyone, no extra paths, kill on cancel",
+          err is None and set(cfg["worker_timeout"].values()) == {3300.0}
+          and cfg["write_paths"] == [] and cfg["read_paths"] == []
+          and cfg["kill_on_cancel"] is True and cfg["write_check"] is True
+          and cfg["result_exit_grace"] == 60.0, str(cfg))
+    c = cfg_doc(new_area("t83a"), worker_timeout_seconds={
+        "default": 1800, "local": 5400, "kimi": 10}, write_paths=[
+        "~/repo-a", "relative/x", "/", "/srv/b/", 7],
+        read_paths=["/tmp/att"], kill_on_cancel=False, write_check=False,
+        result_exit_grace_seconds=30)
+    cfg, err = sm.load_dispatch_config(c)
+    check("per-agent timeout, default, clamp to the 60 s floor",
+          cfg["worker_timeout"] == {"claude": 1800.0, "local": 5400.0,
+                                    "kimi": 60.0, "opencode": 1800.0},
+          str(cfg["worker_timeout"]))
+    check("write_paths: ~ expanded, relative and / dropped, normalized",
+          cfg["write_paths"] == [os.path.expanduser("~/repo-a"), "/srv/b"],
+          str(cfg["write_paths"]))
+    check("flags and grace read", cfg["kill_on_cancel"] is False
+          and cfg["write_check"] is False and cfg["result_exit_grace"] == 30.0
+          and cfg["read_paths"] == ["/tmp/att"], str(cfg))
+    c2 = cfg_doc(new_area("t83b"), worker_timeout_seconds=99999)
+    check("number form, capped under the lease cap",
+          set(sm.load_dispatch_config(c2)[0]["worker_timeout"].values())
+          == {sm.MAX_WORKER_TIMEOUT})
+    # The listener's watchdog must outlast the supervisor's own limit, or a
+    # long worker_timeout_seconds would kill the supervisor and orphan its
+    # worker (the old fixed 3600 s).
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("t83_listener", LISTENER)
+    lmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lmod)
+    long_cfg = cfg_doc(new_area("t83c"), worker_timeout_seconds=7200)
+    check("listener watchdog > worker limit + graces",
+          lmod._safety_timeout(long_cfg, "claude") > 7200 + 60 + 10,
+          str(lmod._safety_timeout(long_cfg, "claude")))
+    check("default watchdog at least the old hour, above 3300 + graces",
+          lmod._safety_timeout(d / "absent.json", "claude")
+          >= max(3600.0, 3300 + 60 + 10))
+
+
+def test_84_timeout_stops_escaped_child(d: Path):
+    # Regression for the orphans of TODO-mcp §1: a helper that left the
+    # worker's session survived the old killpg and kept running after the
+    # attempt was marked 'timeout'.
+    db = new_db(d)
+    cfg = write_cfg(d)
+    child = d / "child.pid"
+    mid = seed(db)
+    t0 = time.time()
+    r = sup_run(d, db, cfg, mid, "--auto", mode="escape", child=child,
+                wtimeout="2")
+    a = attempt_row(db, mid)
+    check("timeout recorded", a is not None and a[0] == "timeout", str(a))
+    check("supervisor rc 3", r.returncode == 3, r.stderr[-300:])
+    cpid = int(child.read_text()) if child.exists() else 0
+    check("escaped child (own session) is stopped too",
+          cpid > 0 and wait_for(lambda: not proc_running(cpid), timeout=5),
+          f"pid={cpid}")
+    check("no tagged process left",
+          _load_workers_mod().tagged(db, message_id=mid) == [])
+    check("stopped within timeout + TERM grace", time.time() - t0 < 30,
+          f"{time.time() - t0:.1f}s")
+
+
+def test_85_hang_after_result_is_stopped(d: Path):
+    # TODO-mcp §3 (worker_771/773): the client printed its final answer and
+    # then never exited. Now it is stopped after result_exit_grace and the
+    # attempt is classified by its protocol evidence, not by the timeout.
+    db = new_db(d)
+    cfg = cfg_doc(d, result_exit_grace_seconds=5)
+    mid = seed(db)
+    t0 = time.time()
+    r = sup_run(d, db, cfg, mid, "--auto", mode="hang_after_result",
+                wtimeout="40")
+    took = time.time() - t0
+    a = attempt_row(db, mid)
+    check("succeeded, not timeout", a is not None and a[0] == "succeeded",
+          str(a))
+    check("marked hung_after_result", a is not None
+          and a[3] == "hung_after_result", str(a))
+    check("rc 0", r.returncode == 0, r.stderr[-300:])
+    check("did not wait for the wall-clock limit", took < 30, f"{took:.1f}s")
+    check("no dispatch-error notice", notice_row(db, mid) is None)
+
+
+def test_86_recovered_final_answer(d: Path):
+    # TODO-mcp §3: uncertain with a full answer in worker_<id>.out — the
+    # answer reaches the sender through the bridge, marked unverified,
+    # instead of a bare dispatch-error notice.
+    db = new_db(d)
+    cfg = write_cfg(d)
+    cid, mid = seed_conv(db, initiator="kimi", recipient="claude")
+    r = sup_run(d, db, cfg, mid, "--auto", mode="envelope_silent",
+                extra_env={"FAKE_ENVELOPE_TEXT": "done: всё сделано\nfiles: a.py"})
+    a = attempt_row(db, mid)
+    check("still uncertain (protocol not done)", a is not None
+          and a[0] == "uncertain", str(a))
+    check("rc 3", r.returncode == 3)
+    rec = q1(db, "SELECT sender, recipient, kind, text, acknowledged FROM"
+                 " messages WHERE dedup_key = ?", f"cclocal:{mid}:recovered")
+    check("recovered answer delivered as a notice to the sender",
+          rec is not None and rec[0] == "claude" and rec[1] == "kimi"
+          and rec[2] == "notice" and "done: всё сделано" in rec[3]
+          and "НЕ подтверждённый" in rec[3] and rec[4] == 0, str(rec))
+    check("no separate dispatch-error notice", notice_row(db, mid) is None)
+    check("dialogue frozen as before", conv_state(db, cid) == "blocked")
+    # wait() reports it with the attempt state, like any supervisor notice.
+    rt = d / "runtime"
+    w = subprocess.run([PY, str(LISTENER), "wait", "--agent", "kimi",
+                        "--conversation", str(cid), "--db", str(db),
+                        "--runtime-dir", str(rt), "--timeout", "3"],
+                       capture_output=True, text=True, timeout=20)
+    ev = json.loads(w.stdout or "{}")
+    check("wait sees it", ev.get("outcome") == "uncertain", w.stdout)
+    # An error envelope is not an answer: plain notice then.
+    mid2 = seed(db)
+    sup_run(d, db, cfg, mid2, "--auto", mode="crash")
+    check("crash without envelope -> classic notice",
+          notice_row(db, mid2) is not None)
+
+
+def _git_repo(path: Path) -> Path:
+    path.mkdir(parents=True, exist_ok=True)
+    for cmd in (["git", "init", "-q"], ["git", "config", "user.email", "t@t"],
+                ["git", "config", "user.name", "t"]):
+        subprocess.run(cmd, cwd=path, check=True, capture_output=True)
+    (path / "tracked.txt").write_text("v1\n")
+    subprocess.run(["git", "add", "."], cwd=path, check=True,
+                   capture_output=True)
+    subprocess.run(["git", "commit", "-qm", "init"], cwd=path, check=True,
+                   capture_output=True)
+    return path
+
+
+def test_87_write_check(d: Path):
+    # TODO-mcp §2: what the worker says it wrote vs. what changed on disk.
+    repo = _git_repo(d / "repo")
+    (repo / "dirty.txt").write_text("before\n")  # dirty before the attempt
+    db = new_db(d)
+    cfg = cfg_doc(d, write_paths=[str(repo)])
+    wm = _load_workers_mod()
+    # (a) "blocked / not applied", but the file changed: warned.
+    mid = seed(db)
+    sup_run(d, db, cfg, mid, "--auto", "--workspace", str(repo),
+            mode="blocked", extra_env={"FAKE_WRITE": str(repo / "dirty.txt")})
+    a = q1(db, "SELECT state, changed_files FROM dispatch_attempts WHERE"
+               " message_id = ?", mid)
+    check("blocked attempt", a is not None and a[0] == "blocked", str(a))
+    changed = json.loads(a[1] or "[]") if a else []
+    check("already-dirty file edited again is detected",
+          changed == [str(repo / "dirty.txt")], str(changed))
+    wc = q1(db, "SELECT kind, text FROM messages WHERE dedup_key = ?",
+            f"cclocal:{mid}:write-check")
+    check("write-check notice on mismatch", wc is not None
+          and "blocked" in wc[1] and "dirty.txt" in wc[1], str(wc))
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("t87_listener", LISTENER)
+    lmod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lmod)
+    row = q1(db, "SELECT id, sender, text, reply_to, kind, dedup_key FROM"
+                 " messages WHERE dedup_key = ?", f"cclocal:{mid}:write-check")
+    con = sqlite3.connect(db)
+    try:
+        check("wait names it write_mismatch",
+              lmod._wait_outcome(con, row) == "write_mismatch")
+    finally:
+        con.close()
+    # (b) report lists exactly what changed: no notice, list stored.
+    mid2 = seed(db)
+    sup_run(d, db, cfg, mid2, "--auto", "--workspace", str(repo),
+            mode="success",
+            extra_env={"FAKE_WRITE": str(repo / "new.txt"),
+                       "FAKE_REPORT": "done: ok\nfiles: new.txt\ncheck: -"})
+    a2 = q1(db, "SELECT state, changed_files FROM dispatch_attempts WHERE"
+                " message_id = ?", mid2)
+    check("succeeded", a2 is not None and a2[0] == "succeeded", str(a2))
+    check("untracked new file listed",
+          json.loads(a2[1] or "[]") == [str(repo / "new.txt")], str(a2))
+    check("no notice when report and disk agree",
+          q1(db, "SELECT 1 FROM messages WHERE dedup_key = ?",
+             f"cclocal:{mid2}:write-check") is None)
+    # (c) report claims a file, nothing changed.
+    mid3 = seed(db)
+    sup_run(d, db, cfg, mid3, "--auto", "--workspace", str(repo),
+            mode="success",
+            extra_env={"FAKE_REPORT": "done: ok\nfiles: ghost.py\ncheck: -"})
+    wc3 = q1(db, "SELECT text FROM messages WHERE dedup_key = ?",
+             f"cclocal:{mid3}:write-check")
+    check("phantom file claim warned", wc3 is not None
+          and "ничего не изменилось" in wc3[0], str(wc3))
+    # commits made by the worker count as changes (HEAD moved)
+    before = wm.snapshot([str(repo)])
+    (repo / "tracked.txt").write_text("v2\n")
+    subprocess.run(["git", "commit", "-qam", "w"], cwd=repo, check=True,
+                   capture_output=True)
+    after = wm.snapshot([str(repo)])
+    check("committed edit detected through HEAD",
+          str(repo / "tracked.txt") in wm.changed_files(before, after),
+          str(wm.changed_files(before, after)))
+    off = cfg_doc(new_area("t87off"), write_paths=[str(repo)],
+                  write_check=False)
+    mid4 = seed(db)
+    sup_run(d, db, off, mid4, "--auto", "--workspace", str(repo),
+            mode="blocked", extra_env={"FAKE_WRITE": str(repo / "x.txt")})
+    check("write_check=false: nothing recorded", q1(
+        db, "SELECT changed_files FROM dispatch_attempts WHERE message_id=?",
+        mid4)[0] is None)
+
+
+def test_88_kill_worker(d: Path):
+    # TODO-mcp §5: stop a running worker on request; the supervisor records
+    # it without a dispatch-error notice (somebody asked for this stop).
+    db = new_db(d)
+    cfg = write_cfg(d)
+    rt = d / "runtime"
+    mid = seed(db)
+    env = dict(os.environ, FAKE_PY=PY, FAKE_WORKER=str(FAKE_WORKER),
+               FAKE_MODE="sleep", FAKE_DB=str(db),
+               FAKE_RUNS=str(d / "runs.txt"), FAKE_AGENT="claude")
+    sup = subprocess.Popen(
+        [PY, str(ON_MESSAGE), str(mid), "--auto", "--db", str(db),
+         "--config", str(cfg), "--runtime-dir", str(rt),
+         "--prompt-template", str(PROMPT),
+         "--claude-launcher", str(FAKE_CLAUDE_LAUNCHER),
+         "--kimi-launcher", str(FAKE_KIMI_LAUNCHER),
+         "--worker-timeout", "60"], env=env,
+        stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+    wm = _load_workers_mod()
+    try:
+        check("worker visible by tag",
+              wait_for(lambda: wm.tagged(db, message_id=mid), timeout=10))
+        st = json.loads(listener_cli("orphans", "claude", rt, db=db,
+                                     cfg=cfg).stdout)
+        check("supervised worker is not an orphan",
+              [w["orphan"] for w in st["workers"]] == [False], str(st))
+        r = listener_cli("kill", "kimi", rt, db=db, cfg=cfg,
+                         env=dict(listener_env()))
+        check("kill needs exactly one --message", r.returncode == 1)
+        r = subprocess.run(listener_cmd("kill", "kimi", rt, db=db, cfg=cfg)
+                           + ["--message", str(mid)], capture_output=True,
+                           text=True, timeout=30)
+        check("foreign agent cannot kill",
+              json.loads(r.stdout).get("error") == "not_this_agents_message",
+              r.stdout)
+        r = subprocess.run(listener_cmd("kill", "claude", rt, db=db, cfg=cfg)
+                           + ["--message", str(mid)], capture_output=True,
+                           text=True, timeout=30)
+        doc = json.loads(r.stdout)
+        check("kill stops the worker", r.returncode == 0
+              and doc["status"] == "stopped" and doc["signalled"], r.stdout)
+        sup.wait(timeout=30)
+    finally:
+        reap(sup)
+    a = q1(db, "SELECT state, note FROM dispatch_attempts WHERE message_id=?",
+           mid)
+    check("attempt marked killed", a is not None and a[1] == "killed:cli",
+          str(a))
+    check("no dispatch-error notice after a requested stop",
+          notice_row(db, mid) is None)
+    check("nothing left", wm.tagged(db, message_id=mid) == [])
+
+
+def test_89_orphan_visible_gates_listener_and_reattach(d: Path):
+    # TODO-mcp §1: an attempt ended ('timeout', dialogue blocked) while its
+    # worker kept running. status shows it, the listener starts nothing
+    # next to it, and reattach supervises it to a delivered result.
+    db = new_db(d)
+    cfg = write_cfg(d)
+    rt = d / "runtime"
+    rt.mkdir(parents=True, exist_ok=True)
+    cid, mid = seed_conv(db, initiator="kimi", recipient="claude")
+    insert_attempt(db, mid, "timeout", 999999, time.time() - 100)
+    con = sqlite3.connect(db)
+    con.execute("UPDATE conversations SET state='blocked' WHERE id=?", (cid,))
+    con.execute("INSERT INTO conversation_transitions (conversation_id, at,"
+                " state, reason) VALUES (?,?, 'blocked', 'dispatch_failed')",
+                (cid, time.time()))
+    con.execute("INSERT INTO messages (sender, recipient, text, reply_to,"
+                " created_at, dedup_key, conversation_id, kind) VALUES"
+                " ('claude','kimi','x',?,?,?,?, 'notice')",
+                (mid, time.time(), f"cclocal:{mid}:dispatch-error", cid))
+    con.commit()
+    con.close()
+    go = d / "go"
+    # The orphan finishes its protocol once `go` exists: result + ack.
+    script = (
+        f"db = {str(db)!r}\n"
+        f"while not os.path.exists({str(go)!r}): time.sleep(0.2)\n"
+        "c = sqlite3.connect(db, timeout=5)\n"
+        f"c.execute(\"INSERT INTO messages (sender, recipient, text, reply_to,"
+        f" created_at, dedup_key, conversation_id, kind, turn) VALUES"
+        f" ('claude','kimi','done: ok', {mid}, ?, 'cclocal:{mid}:result',"
+        f" {cid}, 'result', 2)\", (time.time(),))\n"
+        f"c.execute('UPDATE messages SET acknowledged=1 WHERE id={mid}')\n"
+        "c.commit()\nsys.exit(0)\n")
+    orphan = fake_orphan(db, "claude", mid, script)
+    other = seed(db)  # a dispatchable root task for the same agent
+    lst = None
+    try:
+        check("orphan tagged", wait_for(
+            lambda: _load_workers_mod().tagged(db, message_id=mid), 5))
+        st = json.loads(listener_cli("status", "claude", rt, db=db,
+                                     cfg=cfg).stdout)
+        w = st.get("workers") or []
+        check("status lists it as orphan", len(w) == 1
+              and w[0]["message"] == mid and w[0]["orphan"] is True
+              and w[0]["attempt"] == "timeout", str(st))
+        line = listener_cli("progress", "claude", rt, db=db,
+                            cfg=cfg).stdout
+        check("progress line names the orphan", f"orphan msg#{mid}" in line,
+              line)
+        env = fake_sup_env(d)
+        lst = spawn_listener("claude", rt, db=db, cfg=cfg,
+                             on_message=FAKE_SUPERVISOR, env=env)
+        time.sleep(3.0)
+        sup_log = d / "sup.log"
+        check("no dispatch next to a live orphan",
+              not sup_log.exists() or not sup_log.read_text().strip(),
+              sup_log.read_text() if sup_log.exists() else "")
+        check("listener says why", wait_for(lambda: listener_status(
+            "claude", rt, cfg)["message"] is None, 3))
+        r = subprocess.run(listener_cmd("reattach", "claude", rt, db=db,
+                                        cfg=cfg)
+                           + ["--message", str(mid)], capture_output=True,
+                           text=True, timeout=30)
+        doc = json.loads(r.stdout or "{}")
+        check("reattach adopted it", r.returncode == 0
+              and doc.get("status") == "adopted", r.stdout + r.stderr)
+        check("dialogue re-opened", conv_state(db, cid) == "active"
+              and conv_reasons(db, cid)[-1] == "reattached",
+              str(conv_reasons(db, cid)))
+        check("stale dispatch notice acknowledged", q1(
+            db, "SELECT acknowledged FROM messages WHERE dedup_key=?",
+            f"cclocal:{mid}:dispatch-error")[0] == 1)
+        go.write_text("1")
+        check("adopted attempt succeeds once the worker reports",
+              wait_for(lambda: (attempt_row(db, mid) or ("",))[0]
+                       == "succeeded", 20), str(attempt_row(db, mid)))
+        check("note kept", q1(db, "SELECT note, error_kind FROM"
+                                  " dispatch_attempts WHERE message_id=?",
+                              mid) == ("reattached", "reattached"))
+        check("listener resumes after the orphan is gone",
+              wait_for(lambda: sup_log.exists()
+                       and str(other) in sup_log.read_text(), 15),
+              sup_log.read_text() if sup_log.exists() else "")
+        r = subprocess.run(listener_cmd("reattach", "claude", rt, db=db,
+                                        cfg=cfg)
+                           + ["--message", str(mid)], capture_output=True,
+                           text=True, timeout=30)
+        check("nothing to reattach any more", r.returncode == 1
+              and json.loads(r.stdout)["status"] == "no_live_worker",
+              r.stdout)
+    finally:
+        if lst is not None:
+            stop_listener("claude", rt, cfg, lst)
+        reap(orphan)
+
+
+def test_90_cancel_stops_worker_and_clears_notices(d: Path):
+    server = import_server(d / "server_errors.log")
+    db = d / "bridge.db"
+    cfg = write_cfg(d)
+    set_server_seams(server, d, db, cfg)
+    server._init_db()
+    sm = _load_schema_mod()
+    con = sqlite3.connect(db)
+    sm.ensure_dispatch_schema(con)
+    con.close()
+    old = os.environ.get("AGENT_ID")
+    orphan = None
+    try:
+        os.environ["AGENT_ID"] = "kimi"
+        r = server.start_conversation("claude", "цель")
+        cid, mid = r["conversation_id"], r["message_id"]
+        insert_attempt(db, mid, "spawned", None, time.time())
+        con = sqlite3.connect(db)
+        con.execute("INSERT INTO messages (sender, recipient, text, reply_to,"
+                    " created_at, dedup_key, conversation_id, kind) VALUES"
+                    " ('claude','kimi','n',?,?,'x:1',?, 'notice')",
+                    (mid, time.time(), cid))
+        con.commit()
+        con.close()
+        orphan = fake_orphan(db, "claude", mid)
+        wait_for(lambda: _load_workers_mod().tagged(db, message_id=mid), 5)
+        out = server.conversation("cancel", cid)
+        check("cancel reports the stopped worker", out.get("killed") == [mid],
+              str(out))
+        check("worker gone", wait_for(lambda: orphan.poll() is not None, 5))
+        check("notices of the closed dialogue acknowledged",
+              out.get("notices_cleared") == 1 and q1(
+                  db, "SELECT acknowledged FROM messages WHERE"
+                      " dedup_key='x:1'")[0] == 1, str(out))
+        check("attempt note says who stopped it", q1(
+            db, "SELECT note FROM dispatch_attempts WHERE message_id=?",
+            mid)[0] == "killed:cancel")
+        # kill_on_cancel=false keeps the worker alive
+        cfg2 = cfg_doc(new_area("t90b"), kill_on_cancel=False)
+        server.DISPATCH_CONFIG_PATH = cfg2
+        r2 = server.start_conversation("claude", "цель 2")
+        o2 = fake_orphan(db, "claude", r2["message_id"])
+        try:
+            wait_for(lambda: _load_workers_mod().tagged(
+                db, message_id=r2["message_id"]), 5)
+            out2 = server.conversation("cancel", r2["conversation_id"])
+            check("kill_on_cancel=false: nothing stopped",
+                  out2.get("killed") == [] and o2.poll() is None, str(out2))
+        finally:
+            reap(o2)
+        # MCP listener tool: workers/kill by the sender of the task
+        server.DISPATCH_CONFIG_PATH = cfg
+        r3 = server.start_conversation("claude", "цель 3")
+        o3 = fake_orphan(db, "claude", r3["message_id"])
+        try:
+            wait_for(lambda: _load_workers_mod().tagged(
+                db, message_id=r3["message_id"]), 5)
+            ws = server.listener("workers", r3["message_id"])
+            check("sender sees the recipient's worker",
+                  ws["agent"] == "claude" and [w["message"] for w in
+                                               ws["workers"]]
+                  == [r3["message_id"]], str(ws))
+            os.environ["AGENT_ID"] = "local"
+            try:
+                server.listener("kill", r3["message_id"])
+                check("a third agent may not kill", False)
+            except ValueError:
+                check("a third agent may not kill", True)
+            os.environ["AGENT_ID"] = "kimi"
+            k = server.listener("kill", r3["message_id"])
+            check("sender may kill it", k["status"] == "stopped"
+                  and o3.wait(timeout=10) is not None, str(k))
+        finally:
+            reap(o3)
+    finally:
+        reap(orphan)
+        if old is None:
+            os.environ.pop("AGENT_ID", None)
+        else:
+            os.environ["AGENT_ID"] = old
+
+
+def test_91_report_progress_heartbeat(d: Path):
+    server = import_server(d / "server_errors.log")
+    db = d / "bridge.db"
+    cfg = write_cfg(d)
+    rt = set_server_seams(server, d, db, cfg)
+    server._init_db()
+    old = os.environ.get("AGENT_ID")
+    try:
+        os.environ["AGENT_ID"] = "kimi"
+        mid = server.send_message("claude", "задача")["message_id"]
+        try:
+            server.report_progress(mid, "чужое")
+            check("only the recipient reports", False)
+        except ValueError:
+            check("only the recipient reports", True)
+        os.environ["AGENT_ID"] = "claude"
+        r = server.report_progress(mid, "  этап 2:\n тесты " + "x" * 200)
+        check("one line, capped", "\n" not in r["stage"]
+              and len(r["stage"]) == 80 and r["stage"].startswith("этап 2:"),
+              str(r))
+        server.report_progress(mid, "этап 3: ревью")
+        rt.mkdir(parents=True, exist_ok=True)
+        (rt / f"worker_{mid}.out").write_text("{}\n")
+        # A live process whose cmdline /proc attributes to a listener of
+        # this agent (same trick as test_53).
+        w = subprocess.Popen(listener_cmd("watch", "claude", rt, cfg=cfg),
+                             stdin=subprocess.DEVNULL,
+                             stdout=subprocess.DEVNULL,
+                             stderr=subprocess.DEVNULL, env=listener_env())
+        try:
+            (rt / "claude.listener.pid").write_text(f"{w.pid}\n")
+            (rt / "claude.progress.json").write_text(json.dumps({
+                "format_version": 2, "listener_pid": w.pid,
+                "updated_at": time.time(),
+                "current": {"message": mid, "stage": "supervising",
+                            "supervisor_pid": w.pid, "since": time.time()},
+                "last": None}), encoding="utf-8")
+            line = server.listener("progress")["line"]
+            check("progress line shows output age and the stage",
+                  'stage "этап 3: ревью"' in line and "out " in line, line)
+        finally:
+            reap(w)
+    finally:
+        if old is None:
+            os.environ.pop("AGENT_ID", None)
+        else:
+            os.environ["AGENT_ID"] = old
+
+
+def test_92_write_grants_reach_the_worker(d: Path):
+    repo = d / "repo"
+    repo.mkdir()
+    att = d / "att"
+    att.mkdir()
+    db = new_db(d)
+    cfg = cfg_doc(d, write_paths=[str(repo)], read_paths=[str(att)],
+                  worker_timeout_seconds={"claude": 7200})
+    argv_out = d / "argv.txt"
+    dump = d / "prompt.txt"
+    mid = seed(db)
+    sup_run(d, db, cfg, mid, "--auto", mode="dump", argv_out=argv_out,
+            extra_env={"FAKE_DUMP": str(dump)}, wtimeout=None)
+    argv = argv_out.read_text()
+    check("--add-dir for written and read dirs",
+          f"--add-dir {repo} {att}" in argv, argv)
+    check("absolute Edit/Write rules (// form)",
+          f"Edit(/{repo}/**)" in argv and f"Write(/{repo}/**)" in argv
+          and f"Edit(/{att}" not in argv, argv)
+    prompt = dump.read_text()
+    check("worker is told where it may write and read",
+          f"Запись разрешена также в каталогах: {repo}" in prompt
+          and str(att) in prompt, prompt[:600])
+    check("claim lease covers a 2 h worker limit",
+          "lease_seconds=7800" in prompt, "")
+    check("heartbeat step in the protocol",
+          f"report_progress(message_id={mid}" in prompt
+          and "НЕ блокер" in prompt)
+    # Per-dialogue grant from start_conversation reaches the worker too.
+    server = import_server(d / "server_errors.log")
+    sdb = d / "srv.db"
+    set_server_seams(server, d, sdb, cfg)
+    server._init_db()
+    extra = d / "other-repo"
+    extra.mkdir()
+    old = os.environ.get("AGENT_ID")
+    try:
+        os.environ["AGENT_ID"] = "kimi"
+        for bad in (["relative/x"], ["/"], [os.path.expanduser("~")],
+                    [str(d / "missing")]):
+            try:
+                server.start_conversation("claude", "g", allow_write=bad)
+                check(f"refused {bad}", False)
+            except ValueError:
+                check(f"refused {bad}", True)
+        r = server.start_conversation("claude", "g",
+                                      allow_write=[str(extra)])
+        check("grant stored", r["allow_write"] == [str(extra.resolve())],
+              str(r))
+    finally:
+        if old is None:
+            os.environ.pop("AGENT_ID", None)
+        else:
+            os.environ["AGENT_ID"] = old
+    con = sqlite3.connect(sdb)
+    sm = _load_schema_mod()
+    sm.ensure_dispatch_schema(con)
+    con.close()
+    argv_out.unlink()
+    sup_run(d, sdb, cfg, r["message_id"], "--auto", mode="dump",
+            argv_out=argv_out, extra_env={"FAKE_DUMP": str(dump)})
+    argv = argv_out.read_text()
+    check("dialogue grant added to the config ones",
+          f"Edit(/{extra.resolve()}/**)" in argv
+          and f"Edit(/{repo}/**)" in argv, argv)
+
+
 def main() -> int:
     print(f"tmp: {TMP}")
     tests = [
@@ -3753,6 +4400,16 @@ def main() -> int:
         test_80_opencode_launcher,
         test_81_opencode_local_provider,
         test_82_opencode_dispatch,
+        test_83_config_worker_keys,
+        test_84_timeout_stops_escaped_child,
+        test_85_hang_after_result_is_stopped,
+        test_86_recovered_final_answer,
+        test_87_write_check,
+        test_88_kill_worker,
+        test_89_orphan_visible_gates_listener_and_reattach,
+        test_90_cancel_stops_worker_and_clears_notices,
+        test_91_report_progress_heartbeat,
+        test_92_write_grants_reach_the_worker,
     ]
     try:
         for fn in tests:

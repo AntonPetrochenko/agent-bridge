@@ -41,20 +41,29 @@ stdout goes to 0600 files with keep-newest rotation; the kimi request file
 holds the prompt (0600) instead of argv, so no task payload or secrets leak
 into logs, argv or the process list.
 
+Worker processes are tagged (workers.py): every process a worker starts
+carries AGENT_BRIDGE_DISPATCH=<bridge>:<agent>:<message> in its environment,
+so a timeout, a hang after the final answer or a kill stops the whole worker
+— not just the launcher's process group — and a worker that outlived its
+supervisor is visible (`listener.py status`) and can be re-attached
+(--adopt) or stopped (`listener.py kill`).
+
 Usage:
     on_message.py <message_id> [--auto]          # one message (hook/manual)
     on_message.py --recover                      # retry only never-attempted
+    on_message.py --adopt <message_id>           # re-attach a live orphan
 """
 
 from __future__ import annotations
 
 import argparse
+import json
 import logging
 import os
-import signal
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 from pathlib import Path
 from typing import Any
@@ -113,7 +122,14 @@ STATE_INTERRUPTED = "interrupted"
 STATE_UNCERTAIN = "uncertain"
 NOTIFY_STATES = {STATE_FAILED, STATE_TIMEOUT, STATE_INTERRUPTED, STATE_UNCERTAIN}
 
-WORKER_TIMEOUT_SECONDS = 3300.0  # 55 min, under the worker's 60-min claim lease
+WORKER_TIMEOUT_SECONDS = 3300.0  # default; config.json worker_timeout_seconds
+MAX_LEASE_SECONDS = 14400        # server.py claim_message cap
+WATCH_SECONDS = 1.0              # supervisor poll while the worker runs
+ENVELOPE_CHECK_SECONDS = 5.0     # how often the output tail is inspected
+RECOVERED_TEXT_CHARS = 8000      # recovered final answer cap
+WRITE_CHECK_LIST = 20            # paths named in a write-check notice
+# Clients that print one final {"type":"result"} JSON envelope when done.
+ENVELOPE_RECIPIENTS = {"claude", "local"}
 OUTPUT_KEEP = 20
 SPAWN_GRACE_SECONDS = 60.0       # 'spawned' without pid younger than this: alive
 # A recorded worker pid only counts as "our worker, still running" if /proc
@@ -156,10 +172,18 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                    help="worker cwd; project MCP configs live here")
     p.add_argument("--mcp-config", default=str(WORKSPACE / ".mcp.json"),
                    help="claude worker: --strict-mcp-config source")
-    p.add_argument("--worker-timeout", type=float, default=WORKER_TIMEOUT_SECONDS)
+    p.add_argument("--worker-timeout", type=float, default=None,
+                   help="seconds; default: config.json worker_timeout_seconds"
+                        " (per agent) or 3300")
+    p.add_argument("--adopt", type=int, metavar="MESSAGE_ID",
+                   help="re-attach to a still-running worker whose attempt "
+                        "already ended (timeout/uncertain/...): supervise it "
+                        "to the end and classify it like a normal run")
     args = p.parse_args(argv)
-    if args.recover == (args.message_id is not None):
-        p.error("exactly one of <message_id> or --recover is required")
+    modes = sum([args.recover, args.message_id is not None,
+                 args.adopt is not None])
+    if modes != 1:
+        p.error("exactly one of <message_id>, --recover or --adopt is required")
     return args
 
 
@@ -190,6 +214,25 @@ def _schema_mod() -> Any:
         spec.loader.exec_module(mod)
         _SCHEMA_MOD = mod
     return _SCHEMA_MOD
+
+
+_WORKERS_MOD: Any = None
+
+
+def _workers_mod() -> Any:
+    """systemd/workers.py, loaded by path for the same reason as schema.py."""
+    global _WORKERS_MOD
+    if _WORKERS_MOD is None:
+        import importlib.util
+
+        spec = importlib.util.spec_from_file_location(
+            "agent_bridge_workers", HERE / "workers.py")
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load {HERE / 'workers.py'}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _WORKERS_MOD = mod
+    return _WORKERS_MOD
 
 
 def _init_schema(con: sqlite3.Connection) -> None:
@@ -411,8 +454,26 @@ def _conversation_context(con: sqlite3.Connection, row: tuple) -> str:
     return header + "".join(lines) + "=== конец контекста ===\n"
 
 
+def _lease_seconds(timeout: float) -> int:
+    """Claim lease for the worker: never shorter than the old fixed hour and
+    always longer than the worker may run, so the claim cannot lapse while
+    the worker is still working (server cap MAX_LEASE_SECONDS)."""
+    return int(min(MAX_LEASE_SECONDS, max(3600.0, timeout + 600.0)))
+
+
+def _heartbeat_text(mid: str) -> str:
+    return (
+        "   Долгая работа: на смене этапа и не реже раза в 10 минут вызывай\n"
+        f"   mcp__agent_bridge__report_progress(message_id={mid},\n"
+        '   stage="<этап одной строкой, до 80 символов>"). Это только\n'
+        "   индикация для менеджера: если вызов недоступен или отклонён —\n"
+        "   продолжай без него, это НЕ блокер и не повод для blocked.\n"
+    )
+
+
 def _protocol_text(recipient: str, sender: str, conversation_id: int | None,
-                   kind: str | None, message_id: int) -> str:
+                   kind: str | None, message_id: int,
+                   lease: int = 3600) -> str:
     """Exactly one deterministic protocol per message role — a legacy root
     task, a conversation task (do the work, answer once) or a conversation
     result review (exactly one terminal outcome, no courtesy replies)."""
@@ -420,7 +481,7 @@ def _protocol_text(recipient: str, sender: str, conversation_id: int | None,
     mid, peer = str(message_id), sender
     common_claim = (
         f"1. ДО любой работы вызови mcp__agent_bridge__claim_message("
-        f"message_id={mid}, lease_seconds=3600). Если claimed=false "
+        f"message_id={mid}, lease_seconds={lease}). Если claimed=false "
         "(claimed_by_other / acknowledged / not_found) — ничего не "
         "выполняй, завершись со словом \"skipped\".\n"
     )
@@ -455,7 +516,7 @@ def _protocol_text(recipient: str, sender: str, conversation_id: int | None,
         cid = str(conversation_id)
         return common_claim + (
             "2. Выполни задачу в рамках цели диалога (контекст выше).\n"
-            f"   {_CONV_RULES}\n"
+            f"   {_CONV_RULES}\n" + _heartbeat_text(mid) +
             "3. Успех: mcp__agent_bridge__send_message(\n"
             f'   recipient="{peer}", reply_to={mid},\n'
             f"   conversation_id={cid}, kind=\"result\",\n"
@@ -476,7 +537,7 @@ def _protocol_text(recipient: str, sender: str, conversation_id: int | None,
         "   live bridge.db, не ослабляй permissions, не выполняй\n"
         "   деструктивных и внешних действий (удаление файлов вне задачи,\n"
         "   git push, отправка данных наружу), если их явным образом не\n"
-        "   требует текст сообщения.\n"
+        "   требует текст сообщения.\n" + _heartbeat_text(mid) +
         "3. Успех: отправь mcp__agent_bridge__send_message(\n"
         f'   recipient="{peer}", reply_to={mid},\n'
         f'   dedup_key="{prefix}:{mid}:result",\n'
@@ -499,17 +560,38 @@ def _protocol_text(recipient: str, sender: str, conversation_id: int | None,
 _REPORT_FORMAT = (
     "отчёт строго по строкам, коротко — его читает ревьюер:\n"
     "     done: <итог одной строкой>\n"
-    "     files: <изменённые файлы через запятую или none>\n"
+    "     files: <изменённые файлы через запятую или none; перед отчётом\n"
+    "       сверь по git status --short — диспетчер сравнит этот список\n"
+    "       с фактическими изменениями на диске>\n"
     "     check: <команда проверки> -> <итог одной строкой>\n"
     "     not done: <что не удалось или none>"
 )
 
 
+def _paths_note(recipient: str, plan: "Plan") -> str:
+    """The worker learns where it may write (config write_paths + this
+    dialogue's allow_write) and where attachments may be read from."""
+    out = ""
+    if plan.write_paths:
+        if recipient == "kimi":
+            out += ("\nКаталоги, где задача разрешает запись (у Kimi CLI нет\n"
+                    "allowlist — соблюдай его сам): "
+                    + ", ".join(plan.write_paths) + ".")
+        else:
+            out += ("\nЗапись разрешена также в каталогах: "
+                    + ", ".join(plan.write_paths) + ".")
+    if plan.read_paths:
+        out += ("\nЧтение разрешено также из каталогов (вложения, скриншоты):"
+                " " + ", ".join(plan.read_paths) + ".")
+    return out
+
+
 def _build_prompt(template: str, row: tuple,
-                  con: sqlite3.Connection) -> str:
+                  con: sqlite3.Connection, plan: "Plan | None" = None) -> str:
     out = template
     recipient = row[2]
     deadline = row[6]
+    plan = plan or Plan()
     for token, value in (
         ("{{MESSAGE_ID}}", str(row[0])),
         ("{{SENDER}}", row[1]),
@@ -520,13 +602,162 @@ def _build_prompt(template: str, row: tuple,
         ("{{TEXT}}", row[3]),
         ("{{RESULT_PREFIX}}", AGENT_PREFIX[recipient]),
         ("{{WORKER_LABEL}}", WORKER_LABEL[recipient]),
-        ("{{PERMISSION_NOTE}}", PERMISSION_NOTE[recipient]),
+        ("{{PERMISSION_NOTE}}", PERMISSION_NOTE[recipient]
+         + _paths_note(recipient, plan)),
         ("{{CONTEXT}}", _conversation_context(con, row)),
         ("{{PROTOCOL}}", _protocol_text(recipient, row[1], row[9], row[10],
-                                        row[0])),
+                                        row[0],
+                                        _lease_seconds(plan.timeout))),
     ):
         out = out.replace(token, value)
     return out
+
+
+class Plan:
+    """Per-attempt settings resolved once: wall-clock limit, the grace after
+    a final result envelope, and the extra directories the worker may write
+    to / read from (config.json write_paths/read_paths + the dialogue's
+    allow_write)."""
+
+    def __init__(self, timeout: float = WORKER_TIMEOUT_SECONDS,
+                 grace: float = 60.0, write_paths: list[str] | None = None,
+                 read_paths: list[str] | None = None,
+                 write_check: bool = True):
+        self.timeout = timeout
+        self.grace = grace
+        self.write_paths = list(write_paths or [])
+        self.read_paths = [p for p in (read_paths or [])
+                           if p not in (write_paths or [])]
+        self.write_check = write_check
+
+
+def _conversation_grants(con: sqlite3.Connection,
+                         conversation_id: int | None) -> list[str]:
+    """allow_write of the message's dialogue (start_conversation), validated
+    again here: absolute paths only."""
+    if conversation_id is None or not _conv_schema(con):
+        return []
+    try:
+        row = con.execute("SELECT allow_write FROM conversations WHERE id = ?",
+                          (conversation_id,)).fetchone()
+    except sqlite3.OperationalError:
+        return []  # column not migrated yet: no per-task grants exist
+    if not row or not row[0]:
+        return []
+    try:
+        raw = json.loads(row[0])
+    except ValueError:
+        return []
+    return _schema_mod().clean_paths(raw)
+
+
+def _plan(con: sqlite3.Connection, row: tuple, args: argparse.Namespace,
+          log: logging.Logger) -> Plan:
+    cfg = _load_config(args.config, log)
+    recipient = row[2]
+    timeout = (args.worker_timeout if args.worker_timeout is not None
+               else cfg["worker_timeout"].get(recipient,
+                                              WORKER_TIMEOUT_SECONDS))
+    writes = list(cfg["write_paths"])
+    for p in _conversation_grants(con, row[9]):
+        if p not in writes:
+            writes.append(p)
+    return Plan(timeout=timeout, grace=cfg["result_exit_grace"],
+                write_paths=writes, read_paths=cfg["read_paths"],
+                write_check=cfg.get("write_check", True))
+
+
+def _claude_path_args(plan: Plan) -> list[str]:
+    """--add-dir for every extra directory and explicit Edit/Write rules for
+    the writable ones. `//` marks an absolute filesystem path in Claude Code
+    permission rules — a single `/` would anchor the rule inside the settings
+    directory and match nothing (README, "Headless worker permissions")."""
+    dirs = plan.write_paths + plan.read_paths
+    if not dirs:
+        return []
+    out = ["--add-dir", *dirs]
+    if plan.write_paths:
+        rules = []
+        for p in plan.write_paths:
+            for tool in ("Edit", "Write", "MultiEdit"):
+                rules.append(f"{tool}(/{p}/**)")
+        out += ["--allowedTools", *rules]
+    return out
+
+
+def _worker_command(args: argparse.Namespace, con: sqlite3.Connection,
+                    row: tuple, runtime_dir: Path, plan: Plan | None = None):
+    """Per-recipient worker invocation (symmetry). Returns
+    (argv, prompt_stdin_bytes_or_None, extra_env). The payload goes to the
+    claude worker via stdin and to the kimi worker via a 0600 request file
+    referenced by one short prompt line — never into argv/process list."""
+    plan = plan or Plan()
+    message_id = row[0]
+    recipient = row[2]
+    prompt = _build_prompt(
+        Path(args.prompt_template).read_text(encoding="utf-8"), row, con, plan
+    )
+    paths_env = {"AGENT_BRIDGE_WRITE_PATHS": json.dumps(plan.write_paths),
+                 "AGENT_BRIDGE_READ_PATHS": json.dumps(plan.read_paths)}
+    if recipient == "claude":
+        argv = [
+            args.claude_launcher,
+            "--print",
+            "--output-format",
+            "json",
+            "--no-session-persistence",
+            "--permission-prompts",
+            "none",
+            "--mcp-config",
+            args.mcp_config,
+            "--strict-mcp-config",
+            *_claude_path_args(plan),
+        ]
+        return argv, prompt.encode("utf-8"), paths_env
+    if recipient == "local":
+        # OpenClaude headless: same flag surface as the claude branch, but
+        # permissions come from --permission-mode default + the project
+        # settings allowlist (vibe_coding/.openclaude/settings.local.json),
+        # and the bridge MCP identity is the executor's own AGENT_ID=local.
+        argv = [
+            args.local_launcher,
+            "--print",
+            "--output-format",
+            "json",
+            "--no-session-persistence",
+            "--permission-mode",
+            "default",
+            "--mcp-config",
+            args.local_mcp_config,
+            "--strict-mcp-config",
+            *_claude_path_args(plan),
+        ]
+        return argv, prompt.encode("utf-8"), paths_env
+    if recipient == "opencode":
+        # OpenCode 2 headless: `opencode run` reads the whole message from
+        # stdin when no message argument is given, so the payload never
+        # reaches argv. The launcher injects the bridge MCP server
+        # (AGENT_ID=opencode) and the permission rules through
+        # OPENCODE_CONFIG_CONTENT, plus allow rules for the extra
+        # directories in AGENT_BRIDGE_WRITE_PATHS/READ_PATHS. OpenCode names
+        # MCP tools <server>_<tool>, so the protocol uses those names
+        # directly — a weaker local model should not have to translate them.
+        prompt = prompt.replace("mcp__agent_bridge__", "agent_bridge_")
+        return [args.opencode_launcher], prompt.encode("utf-8"), paths_env
+    # kimi: request file keeps the task text out of argv entirely.
+    request_path = runtime_dir / f"request_{message_id}.txt"
+    fd = os.open(request_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "wb") as f:
+        f.write(prompt.encode("utf-8"))
+    argv = [
+        args.kimi_launcher,
+        "--prompt",
+        f"Прочитай файл {request_path} и строго выполни описанный в нём "
+        "протокол для одного сообщения. Не выводи его содержимое в вывод.",
+        "--output-format",
+        "stream-json",
+    ]
+    return argv, None, {"KIMI_CODE_TRUST_WORKSPACE": "1", **paths_env}
 
 
 def _rotate_outputs(runtime_dir: Path) -> None:
@@ -550,85 +781,67 @@ def _rotate_outputs(runtime_dir: Path) -> None:
                 pass
 
 
-def _worker_command(args: argparse.Namespace, con: sqlite3.Connection,
-                    row: tuple, runtime_dir: Path):
-    """Per-recipient worker invocation (symmetry). Returns
-    (argv, prompt_stdin_bytes_or_None, extra_env). The payload goes to the
-    claude worker via stdin and to the kimi worker via a 0600 request file
-    referenced by one short prompt line — never into argv/process list."""
-    message_id = row[0]
-    recipient = row[2]
-    prompt = _build_prompt(
-        Path(args.prompt_template).read_text(encoding="utf-8"), row, con
-    )
-    if recipient == "claude":
-        argv = [
-            args.claude_launcher,
-            "--print",
-            "--output-format",
-            "json",
-            "--no-session-persistence",
-            "--permission-prompts",
-            "none",
-            "--mcp-config",
-            args.mcp_config,
-            "--strict-mcp-config",
-        ]
-        return argv, prompt.encode("utf-8"), {}
-    if recipient == "local":
-        # OpenClaude headless: same flag surface as the claude branch, but
-        # permissions come from --permission-mode default + the project
-        # settings allowlist (vibe_coding/.openclaude/settings.local.json),
-        # and the bridge MCP identity is the executor's own AGENT_ID=local.
-        argv = [
-            args.local_launcher,
-            "--print",
-            "--output-format",
-            "json",
-            "--no-session-persistence",
-            "--permission-mode",
-            "default",
-            "--mcp-config",
-            args.local_mcp_config,
-            "--strict-mcp-config",
-        ]
-        return argv, prompt.encode("utf-8"), {}
-    if recipient == "opencode":
-        # OpenCode 2 headless: `opencode run` reads the whole message from
-        # stdin when no message argument is given, so the payload never
-        # reaches argv. The launcher injects the bridge MCP server
-        # (AGENT_ID=opencode) and the permission rules through
-        # OPENCODE_CONFIG_CONTENT. OpenCode names MCP tools
-        # <server>_<tool>, so the protocol uses those names directly — a
-        # weaker local model should not have to translate them.
-        prompt = prompt.replace("mcp__agent_bridge__", "agent_bridge_")
-        return [args.opencode_launcher], prompt.encode("utf-8"), {}
-    # kimi: request file keeps the task text out of argv entirely.
-    request_path = runtime_dir / f"request_{message_id}.txt"
-    fd = os.open(request_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-    with os.fdopen(fd, "wb") as f:
-        f.write(prompt.encode("utf-8"))
-    argv = [
-        args.kimi_launcher,
-        "--prompt",
-        f"Прочитай файл {request_path} и строго выполни описанный в нём "
-        "протокол для одного сообщения. Не выводи его содержимое в вывод.",
-        "--output-format",
-        "stream-json",
-    ]
-    return argv, None, {"KIMI_CODE_TRUST_WORKSPACE": "1"}
+class WorkerRun:
+    """What happened to the worker process: exit code, whether the wall-clock
+    limit hit, whether it hung after printing its final answer, and any
+    process that survived SIGKILL."""
+
+    def __init__(self) -> None:
+        self.exit_code: int | None = None
+        self.timed_out = False
+        self.hung = False
+        self.survivors: list[int] = []
+
+
+def _feed_stdin(proc: subprocess.Popen, data: bytes | None) -> None:
+    """Write the prompt and close stdin from a thread: a child that reads
+    slowly must not block the supervisor's watch loop on a full pipe."""
+    if proc.stdin is None:
+        return
+    try:
+        if data:
+            proc.stdin.write(data)
+    except (BrokenPipeError, OSError):
+        pass
+    finally:
+        try:
+            proc.stdin.close()
+        except OSError:
+            pass
+
+
+def _stop(args: argparse.Namespace, message_id: int,
+          proc: subprocess.Popen, log: logging.Logger, why: str) -> list[int]:
+    """Stop the whole worker — tagged processes, descendants and the
+    launcher's group — TERM then KILL (workers.stop_worker)."""
+    res = _workers_mod().stop_worker(args.db, message_id, [proc.pid],
+                                     pgid=proc.pid)
+    log.info("worker stopped message_id=%s why=%s signalled=%d killed=%d "
+             "survivors=%d", message_id, why, len(res["signalled"]),
+             len(res["killed"]), len(res["survivors"]))
+    try:
+        proc.wait(timeout=5)
+    except subprocess.TimeoutExpired:
+        pass
+    return res["survivors"]
 
 
 def _run_worker(args: argparse.Namespace, con: sqlite3.Connection, row: tuple,
-                runtime_dir: Path, log: logging.Logger) -> tuple[int | None, bool]:
+                runtime_dir: Path, log: logging.Logger,
+                plan: Plan | None = None) -> WorkerRun:
+    plan = plan or Plan(timeout=args.worker_timeout or WORKER_TIMEOUT_SECONDS)
     message_id, recipient = row[0], row[2]
+    wm = _workers_mod()
     try:
         argv, prompt_stdin, extra_env = _worker_command(
-            args, con, row, runtime_dir)
+            args, con, row, runtime_dir, plan)
         out_path = runtime_dir / f"worker_{message_id}.out"
         out_fd = os.open(out_path, os.O_CREAT | os.O_WRONLY | os.O_TRUNC, 0o600)
-        env = os.environ.copy()  # each launcher rebuilds its own client env
+        # Each launcher rebuilds its own client env. The tag is what makes
+        # every process of this worker findable later, wherever it ends up.
+        env = os.environ.copy()
         env.update(extra_env)
+        env[wm.TAG_ENV] = wm.tag_value(args.db, recipient, message_id)
         try:
             proc = subprocess.Popen(  # no shell=True, direct argv
                 argv,
@@ -656,20 +869,53 @@ def _run_worker(args: argparse.Namespace, con: sqlite3.Connection, row: tuple,
     except sqlite3.Error as exc:
         log.warning("could not record worker pid message_id=%s kind=%s",
                     message_id, type(exc).__name__)
-    log.info("worker spawned message_id=%s recipient=%s pid=%s",
-             message_id, recipient, proc.pid)
+    log.info("worker spawned message_id=%s recipient=%s pid=%s timeout=%.0f",
+             message_id, recipient, proc.pid, plan.timeout)
     _rotate_outputs(runtime_dir)  # after the current file exists: dir keeps ≤20
-    timed_out = False
-    try:
-        proc.communicate(input=prompt_stdin, timeout=args.worker_timeout)
-    except subprocess.TimeoutExpired:
-        timed_out = True
+    feeder = None
+    if prompt_stdin is not None:
+        feeder = threading.Thread(target=_feed_stdin,
+                                  args=(proc, prompt_stdin), daemon=True)
+        feeder.start()
+    run = WorkerRun()
+    started = time.monotonic()
+    envelope_at: float | None = None
+    next_check = started + ENVELOPE_CHECK_SECONDS
+    watch_envelope = recipient in ENVELOPE_RECIPIENTS
+    while True:
         try:
-            os.killpg(os.getpgid(proc.pid), signal.SIGKILL)
-        except ProcessLookupError:
+            proc.wait(timeout=WATCH_SECONDS)
+            break
+        except subprocess.TimeoutExpired:
             pass
-        proc.communicate()
-    return proc.returncode, timed_out
+        now = time.monotonic()
+        if now - started >= plan.timeout:
+            run.timed_out = True
+            run.survivors = _stop(args, message_id, proc, log, "timeout")
+            break
+        if watch_envelope and envelope_at is None and now >= next_check:
+            next_check = now + ENVELOPE_CHECK_SECONDS
+            if wm.has_result_envelope(out_path):
+                envelope_at = now
+                log.info("final result printed message_id=%s, exit grace "
+                         "%.0fs", message_id, plan.grace)
+        if envelope_at is not None and now - envelope_at >= plan.grace:
+            # The client is done (its final answer is on disk) but does not
+            # exit — e.g. an MCP child keeps it alive. Waiting for the
+            # wall-clock limit only produced 'timeout' with a full answer.
+            run.hung = True
+            run.survivors = _stop(args, message_id, proc, log,
+                                  "hung_after_result")
+            break
+    if feeder is not None:
+        feeder.join(timeout=5)
+    if not run.timed_out and not run.hung:
+        # The launcher is gone, but a child that left its group may not be.
+        leftovers = wm.tagged(args.db, message_id=message_id)
+        if leftovers:
+            run.survivors = _stop(args, message_id, proc, log, "leftovers")
+    run.exit_code = proc.returncode
+    return run
 
 
 def _report_evidence(con: sqlite3.Connection, message_id: int,
@@ -814,22 +1060,33 @@ def _mark_conversation_blocked(con: sqlite3.Connection,
         con.rollback()
 
 
-def _notify_sender(con: sqlite3.Connection, row: tuple, state: str,
-                   log: logging.Logger) -> None:
-    # Short operational notice from the recipient agent to the original
-    # sender: reply_to the task, own dedup prefix, no task text, and the
-    # original is NOT acknowledged on the worker's behalf. kind='notice'
-    # (conversation DBs only) so even an active conversation's listener
-    # refuses to wake a worker on it.
+def _conversation_closed(con: sqlite3.Connection,
+                         conversation_id: int | None) -> bool:
+    """cancelled/completed: the dialogue is over by someone's decision, so a
+    dispatch notice about it is noise (they piled up unread, TODO §3)."""
+    if conversation_id is None or not _conv_schema(con):
+        return False
+    row = con.execute("SELECT state FROM conversations WHERE id = ?",
+                      (conversation_id,)).fetchone()
+    return bool(row) and row[0] in ("cancelled", "completed")
+
+
+def _attempt_note(con: sqlite3.Connection, message_id: int) -> str | None:
+    try:
+        row = con.execute("SELECT note FROM dispatch_attempts"
+                          " WHERE message_id = ?", (message_id,)).fetchone()
+    except sqlite3.OperationalError:
+        return None
+    return row[0] if row else None
+
+
+def _insert_notice(con: sqlite3.Connection, row: tuple, suffix: str,
+                   text: str) -> bool:
+    """One operational message from the recipient agent back to the sender:
+    reply_to the task, dedup '<prefix>:<id>:<suffix>', kind='notice' on a
+    conversations DB so it never wakes a worker. False if it already exists."""
     message_id, sender, recipient = row[0], row[1], row[2]
-    prefix = AGENT_PREFIX[recipient]
-    text = (
-        f"dispatcher ({prefix}): автоматическая попытка для сообщения "
-        f"{message_id} завершилась в состоянии '{state}'. Исходное сообщение "
-        "не подтверждено, автоматический повтор не выполняется — нужно "
-        "ручное решение (выполнить вручную или сбросить строку в "
-        "dispatch_attempts)."
-    )
+    key = f"{AGENT_PREFIX[recipient]}:{message_id}:{suffix}"
     now = time.time()
     try:
         if _conv_schema(con):
@@ -838,8 +1095,8 @@ def _notify_sender(con: sqlite3.Connection, row: tuple, state: str,
                 " (sender, recipient, text, reply_to, created_at,"
                 "  response_deadline, dedup_key, conversation_id, kind)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'notice')",
-                (recipient, sender, text, message_id, now, now + 3600,
-                 f"{prefix}:{message_id}:dispatch-error", row[9]),
+                (recipient, sender, text, message_id, now, now + 3600, key,
+                 row[9]),
             )
         else:
             con.execute(
@@ -847,13 +1104,34 @@ def _notify_sender(con: sqlite3.Connection, row: tuple, state: str,
                 " (sender, recipient, text, reply_to, created_at,"
                 "  response_deadline, dedup_key)"
                 " VALUES (?, ?, ?, ?, ?, ?, ?)",
-                (recipient, sender, text, message_id, now, now + 3600,
-                 f"{prefix}:{message_id}:dispatch-error"),
+                (recipient, sender, text, message_id, now, now + 3600, key),
             )
         con.commit()
-        log.info("dispatch error notice sent message_id=%s state=%s", message_id, state)
+        return True
     except sqlite3.IntegrityError:
-        pass  # notice for this message already delivered (dedup)
+        con.rollback()
+        return False
+
+
+def _notify_sender(con: sqlite3.Connection, row: tuple, state: str,
+                   log: logging.Logger, suffix: str = "dispatch-error") -> None:
+    # Short operational notice from the recipient agent to the original
+    # sender: reply_to the task, own dedup prefix, no task text, and the
+    # original is NOT acknowledged on the worker's behalf. kind='notice'
+    # (conversation DBs only) so even an active conversation's listener
+    # refuses to wake a worker on it.
+    message_id, recipient = row[0], row[2]
+    prefix = AGENT_PREFIX[recipient]
+    text = (
+        f"dispatcher ({prefix}): автоматическая попытка для сообщения "
+        f"{message_id} завершилась в состоянии '{state}'. Исходное сообщение "
+        "не подтверждено, автоматический повтор не выполняется — нужно "
+        "ручное решение (выполнить вручную или сбросить строку в "
+        "dispatch_attempts)."
+    )
+    if _insert_notice(con, row, suffix, text):
+        log.info("dispatch error notice sent message_id=%s state=%s",
+                 message_id, state)
 
 
 def _proc_start(pid: int) -> tuple[str, float] | None:
@@ -935,6 +1213,129 @@ def _reconcile(con: sqlite3.Connection, log: logging.Logger) -> None:
         log.info("reconciled stale attempt message_id=%s -> %s", message_id, state)
 
 
+def _report_text(con: sqlite3.Connection, message_id: int,
+                 recipient: str) -> str | None:
+    """Text of the worker's own report on this message (':result' or
+    ':blocked' key), for the write check. None when it sent none."""
+    prefix = AGENT_PREFIX[recipient]
+    row = con.execute(
+        "SELECT text FROM messages WHERE sender = ? AND reply_to = ?"
+        " AND dedup_key IN (?, ?) ORDER BY id LIMIT 1",
+        (recipient, message_id, f"{prefix}:{message_id}:result",
+         f"{prefix}:{message_id}:blocked")).fetchone()
+    return row[0] if row else None
+
+
+def _snapshot(plan: Plan, args: argparse.Namespace,
+              log: logging.Logger) -> dict[str, Any] | None:
+    if not plan.write_check:
+        return None
+    roots = [args.workspace, *plan.write_paths]
+    try:
+        return _workers_mod().snapshot(roots)
+    except Exception as exc:  # noqa: BLE001 — a check, never a reason to fail
+        log.warning("write snapshot failed kind=%s", type(exc).__name__)
+        return None
+
+
+def _write_check(con: sqlite3.Connection, row: tuple, before: dict | None,
+                 args: argparse.Namespace, plan: Plan, state: str,
+                 log: logging.Logger) -> None:
+    """Compare the files changed on disk during the attempt with what the
+    worker reported (TODO §2). The changed list is stored on the attempt row
+    either way; a mismatch is also told to the sender as a notice — the
+    report alone is no longer the only truth. Paths only, never contents."""
+    if before is None:
+        return
+    message_id, recipient = row[0], row[2]
+    wm = _workers_mod()
+    after = _snapshot(plan, args, log)
+    if after is None:
+        return
+    changed = wm.changed_files(before, after)
+    try:
+        con.execute("UPDATE dispatch_attempts SET changed_files = ?"
+                    " WHERE message_id = ?",
+                    (json.dumps(changed[:500], ensure_ascii=False),
+                     message_id))
+        con.commit()
+    except sqlite3.Error:
+        con.rollback()
+    report = _report_text(con, message_id, recipient)
+    blocked = state == STATE_BLOCKED or bool(
+        report and report.lstrip().lower().startswith("blocked"))
+    if report is None and not changed:
+        return
+    warning = wm.write_check(report, blocked, changed)
+    if warning is None or _conversation_closed(con, row[9]):
+        return
+    shown = ", ".join(changed[:WRITE_CHECK_LIST]) or "ничего"
+    if len(changed) > WRITE_CHECK_LIST:
+        shown += f" … (+{len(changed) - WRITE_CHECK_LIST})"
+    text = (
+        f"dispatcher ({AGENT_PREFIX[recipient]}): сверка записи по сообщению "
+        f"{message_id} — {warning}. За время попытки (git status/HEAD) "
+        f"изменено файлов: {len(changed)}: {shown}. Не верь отчёту на слово:"
+        " проверь git status/diff."
+    )
+    if _insert_notice(con, row, "write-check", text):
+        log.info("write-check notice sent message_id=%s changed=%d",
+                 message_id, len(changed))
+
+
+def _recovered_answer(con: sqlite3.Connection, row: tuple, state: str,
+                      runtime_dir: Path, log: logging.Logger) -> bool:
+    """A worker that ended uncertain/timeout/failed WITHOUT a protocol report
+    may still have printed its final answer (the JSON result envelope in
+    worker_<id>.out). That answer is delivered to the sender instead of the
+    bare dispatch-error notice, marked as unverified — the manager no longer
+    greps logs for it (TODO §3). True when it was delivered."""
+    message_id, recipient = row[0], row[2]
+    if _report_evidence(con, message_id, recipient) is not None:
+        return False
+    env = _workers_mod().result_envelope(
+        runtime_dir / f"worker_{message_id}.out")
+    if env is None or env["is_error"] or not env["text"].strip():
+        return False
+    body = env["text"].strip()
+    if len(body) > RECOVERED_TEXT_CHARS:
+        body = body[:RECOVERED_TEXT_CHARS] + "\n…(обрезано)"
+    turns = f", ходов {env['num_turns']}" if env["num_turns"] else ""
+    text = (
+        f"dispatcher ({AGENT_PREFIX[recipient]}): попытка для сообщения "
+        f"{message_id} завершилась в состоянии '{state}', но воркер напечатал "
+        f"итоговый ответ (worker_{message_id}.out{turns}). Протокол моста он "
+        "не завершил — это НЕ подтверждённый отчёт, сверь с диском. "
+        "Автоматический повтор не выполняется.\n--- ответ воркера ---\n"
+        + body)
+    if _insert_notice(con, row, "recovered", text):
+        log.info("recovered final answer delivered message_id=%s state=%s",
+                 message_id, state)
+        return True
+    return False
+
+
+def _after_failure(con: sqlite3.Connection, row: tuple, state: str,
+                   runtime_dir: Path, log: logging.Logger,
+                   suffix: str = "dispatch-error") -> None:
+    """Hard failure bookkeeping shared by a normal run and --adopt: freeze
+    the dialogue, then tell the sender — with the worker's own final answer
+    when it left one, never at all when the dialogue was already cancelled or
+    completed, or when a human stopped the worker on purpose."""
+    message_id = row[0]
+    if _conversation_closed(con, row[9]):
+        log.info("no notice message_id=%s: conversation closed", message_id)
+        return
+    _mark_conversation_blocked(con, row[9], log)
+    if (_attempt_note(con, message_id) or "").startswith("killed"):
+        log.info("no notice message_id=%s: worker was stopped on request",
+                 message_id)
+        return
+    if _recovered_answer(con, row, state, runtime_dir, log):
+        return
+    _notify_sender(con, row, state, log, suffix)
+
+
 def _process_message(con: sqlite3.Connection, message_id: int,
                      args: argparse.Namespace, log: logging.Logger) -> int:
     """Full lifecycle for one message; returns a process exit code."""
@@ -948,8 +1349,10 @@ def _process_message(con: sqlite3.Connection, message_id: int,
         log.info("attempt already exists, skipping message_id=%s", message_id)
         return 0
     log.info("dispatching message_id=%s recipient=%s", message_id, row[2])
+    plan = _plan(con, row, args, log)
+    before = _snapshot(plan, args, log)
     try:
-        exit_code, timed_out = _run_worker(args, con, row, runtime_dir, log)
+        run = _run_worker(args, con, row, runtime_dir, log, plan)
     except SpawnError as exc:
         # The worker never started (missing/non-executable launcher, bad
         # workspace, unreadable prompt template). Without this the attempt
@@ -960,19 +1363,107 @@ def _process_message(con: sqlite3.Connection, message_id: int,
         kind = exc.kind
         log.error("worker spawn failed message_id=%s kind=%s", message_id, kind)
         _finish_attempt(con, message_id, STATE_FAILED, None, f"spawn:{kind}")
-        _mark_conversation_blocked(con, row[9], log)
-        _notify_sender(con, row, STATE_FAILED, log)
+        _after_failure(con, row, STATE_FAILED, runtime_dir, log)
         return 3
-    state = _classify(con, message_id, row[2], exit_code, timed_out)
-    error_kind = None if state == STATE_SUCCEEDED else f"exit={exit_code}"
-    _finish_attempt(con, message_id, state, exit_code, error_kind)
-    log.info("worker finished message_id=%s state=%s exit=%s timed_out=%s",
-             message_id, state, exit_code, timed_out)
+    # A client stopped after printing its final answer did finish its work:
+    # its protocol evidence decides, not the signal that ended it.
+    exit_code = 0 if run.hung else run.exit_code
+    state = _classify(con, message_id, row[2], exit_code, run.timed_out)
+    error_kind = None if state == STATE_SUCCEEDED else f"exit={run.exit_code}"
+    if run.hung:
+        error_kind = "hung_after_result"
+    if run.survivors:
+        error_kind = f"{error_kind or 'ok'};survivors={len(run.survivors)}"
+    _finish_attempt(con, message_id, state, run.exit_code, error_kind)
+    log.info("worker finished message_id=%s state=%s exit=%s timed_out=%s"
+             " hung=%s", message_id, state, run.exit_code, run.timed_out,
+             run.hung)
+    _write_check(con, row, before, args, plan, state, log)
     if state in NOTIFY_STATES:
         # Freeze the dialogue first (if any): a broken chain must not keep
         # accepting automatic turns while the human decides what to do.
-        _mark_conversation_blocked(con, row[9], log)
-        _notify_sender(con, row, state, log)
+        _after_failure(con, row, state, runtime_dir, log)
+        return 3
+    return 0
+
+
+ADOPTABLE = {STATE_TIMEOUT, STATE_UNCERTAIN, STATE_INTERRUPTED, STATE_FAILED}
+
+
+def _adopt(con: sqlite3.Connection, message_id: int,
+           args: argparse.Namespace, log: logging.Logger) -> int:
+    """Re-attach to a worker that outlived its attempt (TODO §1): the
+    attempt ended (timeout, uncertain, ...) but tagged processes of that
+    message are still running and editing. The attempt goes back to
+    'spawned' with the oldest live pid, a dialogue frozen by that failure is
+    re-opened (reason 'reattached') so the worker's result can still be
+    sent, the stale dispatch notice is acknowledged, and this process then
+    supervises the worker to the end exactly like a normal run.
+
+    rc 0 adopted and finished, 2 nothing to adopt, 3 adopted but failed."""
+    runtime_dir = Path(args.runtime_dir)
+    wm = _workers_mod()
+    row = _fetch_message(con, message_id)
+    att = con.execute("SELECT state FROM dispatch_attempts WHERE message_id = ?",
+                      (message_id,)).fetchone()
+    if row is None or att is None or att[0] not in ADOPTABLE:
+        log.info("adopt: message %s has no adoptable attempt (%s)",
+                 message_id, att[0] if att else None)
+        return 2
+    procs = wm.tagged(args.db, message_id=message_id)
+    if not procs:
+        log.info("adopt: no live worker for message %s", message_id)
+        return 2
+    oldest = procs[0]
+    started_at = time.time() - (oldest["age_s"] or 0.0)
+    cur = con.execute(
+        "UPDATE dispatch_attempts SET state = ?, pid = ?, started_at = ?,"
+        " finished_at = NULL, exit_code = NULL, error_kind = NULL,"
+        " note = 'reattached' WHERE message_id = ? AND state = ?",
+        (STATE_SPAWNED, oldest["pid"], started_at, message_id, att[0]))
+    con.commit()
+    if cur.rowcount != 1:
+        log.info("adopt: attempt %s changed concurrently", message_id)
+        return 2
+    cid = row[9]
+    if cid is not None and _conv_schema(con):
+        now = time.time()
+        c = con.execute(
+            "UPDATE conversations SET state = 'active', updated_at = ?"
+            " WHERE id = ? AND state = 'blocked' AND expires_at > ?",
+            (now, cid, now))
+        if c.rowcount == 1:
+            con.execute(
+                "INSERT INTO conversation_transitions"
+                " (conversation_id, at, state, reason)"
+                " VALUES (?, ?, 'active', 'reattached')", (cid, now))
+    prefix = AGENT_PREFIX[row[2]]
+    con.execute(
+        "UPDATE messages SET acknowledged = 1 WHERE reply_to = ?"
+        " AND sender = ? AND dedup_key IN (?, ?)",
+        (message_id, row[2], f"{prefix}:{message_id}:dispatch-error",
+         f"{prefix}:{message_id}:recovered"))
+    con.commit()
+    log.info("adopted worker message_id=%s pid=%s processes=%d", message_id,
+             oldest["pid"], len(procs))
+    plan = _plan(con, row, args, log)
+    deadline = time.monotonic() + plan.timeout
+    timed_out = False
+    while wm.tagged(args.db, message_id=message_id):
+        if time.monotonic() >= deadline:
+            timed_out = True
+            res = wm.stop_worker(args.db, message_id)
+            log.info("adopted worker stopped message_id=%s killed=%d",
+                     message_id, len(res["killed"]))
+            break
+        time.sleep(WATCH_SECONDS)
+    state = _classify(con, message_id, row[2], 0, timed_out)
+    _finish_attempt(con, message_id, state, None,
+                    "reattached" + (";timeout" if timed_out else ""))
+    log.info("adopted worker finished message_id=%s state=%s", message_id,
+             state)
+    if state in NOTIFY_STATES:
+        _after_failure(con, row, state, runtime_dir, log, "adopt-error")
         return 3
     return 0
 
@@ -1013,6 +1504,8 @@ def main(argv: list[str] | None = None) -> int:
         _reconcile(con, log)
         if args.recover:
             return _recover(con, args, log)
+        if args.adopt is not None:
+            return _adopt(con, args.adopt, args, log)
         return _process_message(con, args.message_id, args, log)
     except Exception:
         log.exception("supervisor failed (message_id=%s)", args.message_id)

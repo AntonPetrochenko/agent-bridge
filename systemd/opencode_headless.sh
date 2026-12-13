@@ -14,6 +14,10 @@
 #     $OPENCODE_WORKER_PERMISSIONS). `run` is started WITHOUT --auto: any
 #     request those rules leave at "ask" is rejected automatically, and the
 #     worker is told so — the honest outcome is a `blocked:` report;
+#   * allow rules for the extra directories the supervisor passes in
+#     AGENT_BRIDGE_WRITE_PATHS / AGENT_BRIDGE_READ_PATHS (JSON lists from
+#     config.json write_paths/read_paths and the dialogue's allow_write),
+#     appended last because the last matching rule wins;
 #   * optionally, the local llama-server as an OpenAI-compatible provider
 #     (OPENCODE_WORKER_PROVIDER=local), built from the same LOCAL_CLAUDE_*
 #     assignments in ~/.bash_aliases as oclocal_headless.sh.
@@ -91,6 +95,29 @@ if not isinstance(rules, list) or not all(
         for r in rules):
     sys.exit("opencode_headless: permissions must be a list of"
              " {action, resource, effect} rules")
+import os
+def _dirs(name):
+    try:
+        raw = json.loads(os.environ.get(name) or "[]")
+    except ValueError:
+        return []
+    return [p.rstrip("/") for p in raw
+            if isinstance(p, str) and p.startswith("/") and p != "/"]
+writes, reads = _dirs("AGENT_BRIDGE_WRITE_PATHS"), _dirs("AGENT_BRIDGE_READ_PATHS")
+base = list(rules)
+for p in writes + reads:
+    for res in (p, p + "/*"):
+        rules.append({"action": "external_directory", "resource": res,
+                      "effect": "allow"})
+    rules.append({"action": "read", "resource": p + "/*", "effect": "allow"})
+for p in writes:
+    rules.append({"action": "edit", "resource": p + "/*", "effect": "allow"})
+if writes or reads:
+    # The .env rules of the base set (deny, and the .env.example exception
+    # after it) are repeated last, so secrets stay denied inside the granted
+    # directories too.
+    rules += [r for r in base if r.get("action") in ("read", "edit")
+              and ".env" in str(r.get("resource"))]
 cfg = {
     "$schema": "https://opencode.ai/config.json",
     "mcp": {"servers": {"agent_bridge": {
