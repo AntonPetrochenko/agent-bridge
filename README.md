@@ -29,22 +29,24 @@ The reference Claude Code setup runs the Claude-side worker against **Strata**, 
 ## How it works
 
 ```text
-Claude Code session ── MCP stdio ──► server.py (AGENT_ID=claude) ─┐
+Claude Code session ── MCP stdio ──► server.py (AGENT_ID=claude) ──┐
 OpenClaude session ─── MCP stdio ──► server.py (AGENT_ID=local) ──┼──► bridge.db
-Kimi CLI session ───── MCP stdio ──► server.py (AGENT_ID=kimi) ───┘
+Kimi CLI session ───── MCP stdio ──► server.py (AGENT_ID=kimi) ──┤
+OpenCode 2 session ─── MCP stdio ──► server.py (AGENT_ID=opencode) ┘
                                         ▲
                                         │ scan / dispatch
                               systemd/listener.py
                                         │
                               systemd/on_message.py
                                         │
-                  one-shot Claude, Kimi or OpenClaude worker
+                  one-shot Claude, Kimi, OpenClaude or OpenCode worker
               (cclocal_headless.sh / kimi_headless.sh /
               oclocal_headless.sh → OpenClaude on the local model
-              through the OpenAI-compatible llama-server/Strata endpoint)
+              through the OpenAI-compatible llama-server/Strata endpoint,
+              or opencode_headless.sh → OpenCode 2)
 ```
 
-Each MCP server process derives its sender identity from `AGENT_ID`; tool arguments cannot impersonate another sender. All three sessions point at the same `bridge.db`, each with its own value of `AGENT_ID`. Agent ids are fixed (`claude`, `kimi` and `local`, `AGENTS` in `server.py`); the names `cclocal` and `oclocal` elsewhere in this README are only the local launcher/integration names and the report prefixes for the `claude` and `local` sides — `AGENT_ID=cclocal` and `AGENT_ID=oclocal` are rejected.
+Each MCP server process derives its sender identity from `AGENT_ID`; tool arguments cannot impersonate another sender. All sessions point at the same `bridge.db`, each with its own value of `AGENT_ID`. Agent ids are fixed (`claude`, `kimi`, `local` and `opencode`, `AGENTS` in `server.py`); the names `cclocal` and `oclocal` elsewhere in this README are only the local launcher/integration names and the report prefixes for the `claude` and `local` sides — `AGENT_ID=cclocal` and `AGENT_ID=oclocal` are rejected.
 
 Interactive MCP sessions do not receive push notifications: an active agent checks `receive_messages` when it is already running. The optional listener adds the headless path: it scans the database, runs `on_message.py` for one dispatchable message and waits until that supervisor exits before scanning again.
 
@@ -188,13 +190,14 @@ OpenCode names MCP tools `<server>_<tool>`, so the bridge tools are `agent_bridg
 | Tool | Purpose |
 |---|---|
 | `send_message` | Store a message, optionally linked with `reply_to`, deadline and `dedup_key`. |
-| `receive_messages` | Return unread messages for the current `AGENT_ID`; optionally long-poll up to 30 seconds. |
+| `receive_messages` | Return unread messages for the current `AGENT_ID`; optionally long-poll up to 300 seconds (`AGENT_BRIDGE_MAX_WAIT`). |
 | `claim_message` | Atomically claim or renew a message lease before headless execution. |
 | `release_message` | Return an unfinished claim to the shared inbox without acknowledging it. |
 | `mark_read` | Acknowledge completed messages; only the recipient can acknowledge. |
-| `start_conversation` | Create a bounded dialogue and send its root `task`. |
-| `conversation` | Inspect, complete, cancel or escalate a dialogue. |
-| `listener` | Enable, disable or inspect the current agent's background listener; `action="progress"` returns the same one-line progress string as the cclocal status line. |
+| `start_conversation` | Create a bounded dialogue and send its root `task`; `allow_write` grants the worker extra writable directories for this dialogue only. |
+| `conversation` | Inspect, complete, cancel or escalate a dialogue. Closing it acknowledges its notices; `cancel` also stops a worker of it that is still running. |
+| `listener` | Enable, disable or inspect the current agent's background listener; `action="progress"` returns the same one-line progress string as the cclocal status line. With `message_id`: `workers`, `kill`, `reattach` — see [Worker control](#worker-control). |
+| `report_progress` | Heartbeat of a headless worker: one short stage line for the message it works on, shown in the progress line. |
 | `manager` | `claude` only: turn [manager mode](#manager-mode) on for a project (`action="on"`, returns the role text) or inspect it (`action="status"`). There is no `off` for the model. |
 
 The server also exposes one MCP prompt, `manager`, which Claude Code shows as the slash command `/mcp__agent_bridge__manager`.
@@ -413,6 +416,53 @@ Register it in `~/.openclaude/settings.json`:
 
 **Refresh behavior:** stock OpenClaude re-runs a status line command on TUI events only (assistant message, mode switches), so the line updates between events but does not tick on a timer; it also strips the unknown `refreshInterval` key instead of failing the file, so the snippet above is safe on a stock build. Periodic refresh requires a build with the `statusLine.refreshInterval` patch (proposed upstream; locally applied via `npm link` from a patched clone). The same output contract as everywhere else: ids, enums and numbers only, never task text.
 
+## Worker control
+
+Long headless runs (30–60+ minutes on a local model) used to fail in four ways: the worker outlived its timed-out attempt and kept editing files while `listener status` said `idle`; a cancelled dialogue's worker kept working; a worker that had printed its full answer but never exited ended as `timeout`, so the manager pulled the answer out of `worker_<id>.out` by hand; and worker reports about writes ("permission denied, nothing changed") did not match the disk. The settings and tools below address these ([docs/TODO-mcp-improvements.md](docs/TODO-mcp-improvements.md)).
+
+### Settings (`systemd/config.json`)
+
+```json
+{
+  "worker_timeout_seconds": {"default": 3300, "local": 5400},
+  "result_exit_grace_seconds": 60,
+  "write_paths": ["~/work/cultura-backend", "~/work/bsc-auth"],
+  "read_paths": ["/tmp/agent-bridge-attachments"],
+  "kill_on_cancel": true,
+  "write_check": true
+}
+```
+
+- `worker_timeout_seconds` — the worker wall-clock limit, a number or per agent with a `default` (60…13800 s — the claim lease cap of 14400 s minus a 600 s margin, both from one constant in `schema.py`; the old fixed 3300 s stays the default). The claim lease in the worker prompt and the listener's own watchdog follow it, so a longer limit never strands the worker or its supervisor.
+- `result_exit_grace_seconds` — a `claude`/`local` worker whose final JSON answer is already in its output but whose process does not exit is stopped after this grace; the attempt is then classified by its protocol evidence (`error_kind=hung_after_result`), not by the wall-clock limit.
+- `write_paths` — directories outside the project where headless workers may write. Claude Code and OpenClaude workers get `--add-dir` plus `Edit/Write/MultiEdit(//<dir>/**)` rules, OpenCode workers `external_directory`/`edit` allow rules (the `.env` denials stay in force). Kimi CLI has no allowlist: it is only told about them. `start_conversation(allow_write=[...])` adds directories for one dialogue (absolute existing directories; `/` and the home directory itself are refused).
+- `read_paths` — directories workers may read, e.g. a fixed place for ticket screenshots and other attachments, so they never have to be copied into a repository (and risk being committed).
+- `kill_on_cancel` — `conversation(action="cancel")` stops a still-running worker of that dialogue (default on).
+- `write_check` — compare the files changed during each attempt with the report's `files:` line (default on; it costs two `git status` runs per attempt).
+
+### Every worker process is tagged
+
+The supervisor starts each worker with `AGENT_BRIDGE_DISPATCH=<bridge id>:<agent>:<message id>` in its environment (ids only). Every process the client starts inherits it — whatever session or process group it moves to — so "the worker of message N" is a `/proc` scan, not a guess about one pid. That is what the rest relies on:
+
+- **Stopping is complete.** Timeout, hang-after-answer and `kill` send SIGTERM to every tagged process, their descendants and the launcher's group, then SIGKILL after 10 s. Anything that survives is recorded (`error_kind=…;survivors=N`).
+- **Orphans are visible.** `listener status` (CLI and MCP) lists `workers`: pids, attempt state, `orphan` (no supervisor waits for it any more), age and size of `worker_<id>.out`, the last heartbeat stage. The progress line shows `orphan msg#N …`, and an idle listener next to an orphan reports stage `orphan`.
+- **One worker per identity, really.** While a worker of its agent runs outside a supervisor, the listener starts nothing new for that agent (one local model, one working tree) and logs why.
+
+```bash
+uv run python systemd/listener.py orphans  --agent local
+uv run python systemd/listener.py kill     --agent local --message 785
+uv run python systemd/listener.py reattach --agent local --message 785
+```
+
+`kill` marks the attempt `note=killed:<by>` before signalling, so no dispatch-error notice follows a stop somebody asked for. `reattach` starts `on_message.py --adopt <id>`: the attempt goes back to `spawned` with the live pid, a dialogue frozen by that failure is re-opened (transition `reattached`) so the worker's result can still be sent, the stale dispatch notice is acknowledged, and the worker is supervised to the end and classified like a normal run, with a write check from the moment of adoption (edits made before it are invisible, so only unreported changes are flagged). Over MCP the same actions are `listener(action="workers"|"kill"|"reattach", message_id=N)`, allowed to the sender and to the recipient of that message.
+
+### What the manager receives
+
+- **Recovered answer.** An attempt that ends `uncertain`, `timeout` or `failed` without a protocol report, but whose output holds a successful final JSON answer, delivers that answer as a notice (`<prefix>:<id>:recovered`) instead of the bare dispatch-error notice. It is marked as unverified; `wait` reports it with the attempt state.
+- **Write check.** The attempt row stores `changed_files` (git status of the workspace and `write_paths` before and after, content hashes, plus files of commits made in between). When the report disagrees — "blocked" or `files: none` while files changed, files listed that did not change, changes missing from the list — the sender gets a `<prefix>:<id>:write-check` notice with the actual list, and `wait` reports `write_mismatch`. Directories outside a git work tree are not checked.
+- **Heartbeat.** Workers are asked to call `report_progress(message_id, stage)` on each stage change and at least every 10 minutes; the progress line shows `out 40s ago stage "tests" 3m ago`. If the call is denied, the worker carries on — it is never a reason for `blocked`. Allow `mcp__agent_bridge__report_progress` in the worker allowlist to get it.
+- **Closed dialogues stay quiet.** `complete` and `cancel` acknowledge the dialogue's unread notices, and the supervisor sends none for a dialogue that is already cancelled or completed.
+
 ## Interactive bridge-agent mode
 
 An interactive window can consume bridge tasks itself — no manager loop, no headless dispatch. This ships as two **prompt commands** (markdown files, zero client patches: the client expands the command into a user message and the model runs the loop through the eight bridge MCP tools it is already connected with):
@@ -470,7 +520,7 @@ Claude-side workers start with `--permission-prompts none`: there is no human to
 Minimal sets per task type:
 
 - **Ordinary two-way task** (read code, answer over the bridge): the `mcp__agent_bridge__*` tools plus sandboxed read-only commands are enough. The worker must be able to finish either way — `result` or `blocked` — without writing anything.
-- **Engineering task** (edits in the repo): add file rules matching the target paths, plus explicit `Bash(...)` entries for every interpreter invocation the task uses (`uv run …`, `.venv/bin/python …`, `bash script.sh`) — the sandbox never auto-approves them. If those rules are absent, the dispatch ends `blocked` after burning the whole worker run; mark such tasks "interactive session" instead of dispatching them.
+- **Engineering task** (edits in the repo): add file rules matching the target paths, plus explicit `Bash(...)` entries for every interpreter invocation the task uses (`uv run …`, `.venv/bin/python …`, `bash script.sh`) — the sandbox never auto-approves them. If those rules are absent, the dispatch ends `blocked` after burning the whole worker run; mark such tasks "interactive session" instead of dispatching them. Repositories outside the workspace are easiest to grant through `write_paths` in `config.json` (or `allow_write` for one dialogue): the supervisor then passes the matching `--add-dir` and `//`-form `Edit/Write` rules itself ([Worker control](#worker-control)).
 
 Denial behavior:
 
@@ -484,7 +534,7 @@ Why an extended allowlist can appear to "not reach" the worker (TODO P1-11): the
 - **One attempt barrier:** `dispatch_attempts.message_id` is the primary key. A rescan, restart or duplicate listener cannot launch the same message twice.
 - **No automatic retry:** crash, timeout or uncertainty remains visible for a human decision; a short operational notice is sent without task payload.
 - **Evidence-based success:** exit code 0 alone is not success. The protocol requires an acknowledged original plus the appropriate result, blocked report, follow-up or terminal conversation state.
-- **Lease and timeout:** worker claims expire; a worker timeout kills only that worker process group.
+- **Lease and timeout:** worker claims expire, and the lease in the worker prompt always outlasts the configured worker limit. A timeout stops the whole tagged worker — not just its process group — and a worker that outlives its attempt anyway is listed as an orphan and blocks new dispatch for its agent until it is killed or re-attached ([Worker control](#worker-control)).
 - **Delivery window:** never-attempted messages are dispatched regardless of `response_deadline`, within `dispatch_max_age_seconds`; older ones wait for a human.
 - **Answered means done:** a message its recipient has already replied to (anything but a `notice`) is never dispatched headless, attempt row or not. This covers interactive bridge-agent shifts, which answer `blocked: …` and release without creating a `dispatch_attempts` row; a second, headless run would repeat the work and its report would be swallowed by the `<prefix>:<id>:result` dedup key. A manual `on_message.py <id>` still runs it on purpose.
 - **Supervisor failures back off:** if a dispatch leaves no `dispatch_attempts` row (the supervisor crashed at start or could not be spawned), the listener waits 2, 4, 8 … up to 60 s before trying again instead of re-running the same message in a tight loop; each pause is logged as `no attempt recorded`.
@@ -513,9 +563,9 @@ uv run python systemd/test_dispatcher.py
 
 `test_bridge.py` is a destructive end-to-end test that deletes and recreates `bridge.db`. Run it only in a disposable copy of the project before live traffic, never against a database containing real messages.
 
-Current safe suite: 76 dispatcher tests, including a deterministic stress test for concurrent supervisors against a non-WAL database held by a writer.
+Current safe suite: 87 dispatcher tests, including a deterministic stress test for concurrent supervisors against a non-WAL database held by a writer.
 
-`systemd/schema.py` is the shared core of the dispatcher: DDL, the connection recipe, the `config.json` reader and the single definition of the dispatch set used by both the listener and `--recover`. Change dispatch rules there, not in the callers.
+`systemd/schema.py` is the shared core of the dispatcher: DDL, the connection recipe, the `config.json` reader and the single definition of the dispatch set used by both the listener and `--recover`. Change dispatch rules there, not in the callers. `systemd/workers.py` owns everything about worker processes: the environment tag, finding and stopping them, reading the final answer from their output, and the git snapshots of the write check.
 
 ## Known limitations
 

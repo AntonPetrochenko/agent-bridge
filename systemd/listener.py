@@ -59,6 +59,21 @@ CLI (emergency control without an MCP session):
                                                                 # an event
     listener.py pending  --agent ... [--db --config]            # read-only
                                                                 # backlog JSON
+    listener.py orphans  --agent ... [--db --runtime-dir]       # live workers
+    listener.py kill     --agent ... --message N [--db]         # stop worker
+    listener.py reattach --agent ... --message N [--db ...]     # supervise an
+                                                                # orphan again
+
+Workers outside the listener's sight. Every worker process carries its
+message id in an environment tag (workers.py), so the listener can see
+workers no supervisor is waiting for any more — an attempt that ended
+(timeout, uncertain) while its processes kept running, or a manual run. While
+such a worker of its agent is alive the listener dispatches nothing new (one
+worker per identity: one local model, one working tree) and `status` lists it
+under `workers` with orphan=true, the age of worker_<id>.out and the last
+heartbeat stage. `kill` stops it (TERM, then KILL after 10 s); `reattach`
+starts `on_message.py --adopt`, which supervises it to the end and delivers
+its result like a normal run.
 """
 
 from __future__ import annotations
@@ -256,6 +271,24 @@ def _schema_mod() -> Any:
         spec.loader.exec_module(mod)
         _SCHEMA_MOD = mod
     return _SCHEMA_MOD
+
+
+_WORKERS_MOD: Any = None
+
+
+def _workers_mod() -> Any:
+    """systemd/workers.py, loaded by path like schema.py."""
+    global _WORKERS_MOD
+    if _WORKERS_MOD is None:
+        import importlib.util
+        spec = importlib.util.spec_from_file_location(
+            "agent_bridge_workers", HERE / "workers.py")
+        if spec is None or spec.loader is None:
+            raise ImportError(f"cannot load {HERE / 'workers.py'}")
+        mod = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(mod)
+        _WORKERS_MOD = mod
+    return _WORKERS_MOD
 
 
 def _ensure_schema(agent: str, db: str | Path, rt: Path) -> None:
@@ -525,8 +558,12 @@ WAIT_RC_EVENT, WAIT_RC_ERROR, WAIT_RC_TIMEOUT = 0, 1, 2
 def _wait_outcome(con: sqlite3.Connection, row: tuple) -> str:
     """Enum for one message addressed to the waiter — never its text.
     done | blocked for a report, the attempt state (failed, timeout,
-    uncertain, interrupted) for a supervisor notice."""
+    uncertain, interrupted) for a supervisor notice — also for the one that
+    carries a recovered final answer — and write_mismatch for a write-check
+    notice (the report disagrees with the files changed on disk)."""
     _mid, _sender, text, reply_to, kind, dedup = row
+    if (dedup or "").endswith(":write-check"):
+        return "write_mismatch"
     if kind == "notice" or (dedup or "").endswith(":dispatch-error"):
         if reply_to is not None and _schema_mod().has_dispatch_table(con):
             st = con.execute("SELECT state FROM dispatch_attempts"
@@ -683,6 +720,17 @@ def pending(agent: str, config: str, db: str | Path) -> dict[str, Any]:
 
 # ----------------------------------------------------------------- dispatch
 
+def _safety_timeout(config: str | Path, agent: str) -> float:
+    """Watchdog for the supervisor itself: the worker limit it enforces plus
+    every grace it may spend stopping and checking, plus a margin. Fixed at
+    an hour before, which a longer worker_timeout_seconds would have cut —
+    killing the supervisor and leaving its worker an orphan."""
+    cfg, _err = _schema_mod().load_dispatch_config(config)
+    worker = cfg["worker_timeout"].get(agent, 3300.0)
+    return max(WORKER_SAFETY_TIMEOUT, worker + cfg["result_exit_grace"]
+               + _workers_mod().KILL_GRACE_SECONDS + 300.0)
+
+
 def _dispatch_and_wait(agent: str, mid: int, db: str, config: str,
                        rt: Path, on_message: str,
                        progress: "_ProgressTracker | None" = None,
@@ -708,6 +756,7 @@ def _dispatch_and_wait(agent: str, mid: int, db: str, config: str,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
             start_new_session=True,  # own group: watchdog kills only it
+            env=_workers_mod().untagged_env(),
         )
     except OSError as exc:
         _log(rt, f"agent={agent} spawn failed message={mid} "
@@ -716,7 +765,7 @@ def _dispatch_and_wait(agent: str, mid: int, db: str, config: str,
     if progress is not None:
         progress.supervising(mid, proc.pid)
     try:
-        rc = proc.wait(timeout=WORKER_SAFETY_TIMEOUT)
+        rc = proc.wait(timeout=_safety_timeout(config, agent))
         _log(rt, f"agent={agent} supervisor exited message={mid} rc={rc}")
         return ("rc", proc.pid, rc)
     except subprocess.TimeoutExpired:
@@ -728,6 +777,20 @@ def _dispatch_and_wait(agent: str, mid: int, db: str, config: str,
             pass
         proc.wait()
         return ("timeout", proc.pid, None)
+
+
+BUSY_POLL_SECONDS = 5.0
+
+
+def _busy_with(db: str | Path, agent: str) -> int | None:
+    """Message id of a live tagged worker of this agent, or None. Called only
+    while this listener runs no supervisor, so anything found is a worker
+    nobody of ours is waiting for."""
+    try:
+        procs = _workers_mod().tagged(db, agent=agent)
+    except Exception:  # noqa: BLE001 — an observation, never a crash
+        return None
+    return procs[0]["message"] if procs else None
 
 
 def _sleeper(rt: Path, agent: str, total: float = POLL_SECONDS) -> bool:
@@ -781,6 +844,8 @@ def run(agent: str, db: str, config: str, runtime_dir: str,
         # message is still a candidate then, and without a pause the loop
         # re-ran it ~50 times a second forever.
         no_attempt = 0
+        busy_logged: int | None = None
+        next_busy_check = 0.0
         while True:
             if _is_disabled(rt, agent):
                 _log(rt, f"agent={agent} disabled, exiting (no PID killed)")
@@ -789,6 +854,29 @@ def run(agent: str, db: str, config: str, runtime_dir: str,
                 if not _sleeper(rt, agent):
                     break
                 continue
+            # A worker of this agent that no supervisor of ours waits for
+            # (orphan after a timeout, a manual run) still holds the model and
+            # the working tree: no second one is started next to it.
+            # The /proc scan reads the environment of every own process, so
+            # it runs at most every BUSY_POLL_SECONDS — and right after a
+            # dispatch, when an orphan of that very worker may have stayed.
+            busy = None
+            if time.monotonic() >= next_busy_check:
+                busy = _busy_with(db, agent)
+                next_busy_check = time.monotonic() + BUSY_POLL_SECONDS
+            if busy is not None:
+                if busy != busy_logged:
+                    _log(rt, f"agent={agent} worker for message={busy} still"
+                             f" running outside a supervisor, not"
+                             f" dispatching")
+                    busy_logged = busy
+                _set_state(rt, agent, f"busy_worker:{busy}")
+                if not _sleeper(rt, agent, BUSY_POLL_SECONDS):
+                    break
+                continue
+            if busy_logged is not None:
+                _set_state(rt, agent, "idle")
+                busy_logged = None
             try:
                 mid = _scan(db, agent, _max_age(config))
                 fails = 0
@@ -818,6 +906,7 @@ def run(agent: str, db: str, config: str, runtime_dir: str,
             # on_message about what an outcome means.
             result = _attempt_result(db, mid)
             progress.finished(mid, result, sup_rc, time.time() - started)
+            next_busy_check = 0.0  # leftovers of that worker: look now
             _set_state(rt, agent, "idle")
             if result is None:
                 no_attempt += 1
@@ -861,7 +950,79 @@ def _trust_progress(prog: dict[str, Any] | None,
     return prog
 
 
-def status(agent: str, config: str, runtime_dir: str | Path) -> dict[str, Any]:
+def _heartbeats(db: str | Path, ids: list[int]) -> dict[int, tuple[str, float]]:
+    """Last report_progress stage per message (read-only, best effort)."""
+    if not ids:
+        return {}
+    try:
+        con = _schema_mod().connect_readonly(db)
+    except (OSError, ValueError, sqlite3.Error):
+        return {}
+    if con is None:
+        return {}
+    try:
+        marks = ",".join("?" * len(ids))
+        return {int(r[0]): (str(r[1]), float(r[2])) for r in con.execute(
+            f"SELECT message_id, stage, at FROM worker_progress"
+            f" WHERE message_id IN ({marks})", ids)}
+    except sqlite3.Error:
+        return {}
+    finally:
+        con.close()
+
+
+def _attempt_states(db: str | Path, ids: list[int]) -> dict[int, str]:
+    if not ids:
+        return {}
+    try:
+        con = _schema_mod().connect_readonly(db)
+    except (OSError, ValueError, sqlite3.Error):
+        return {}
+    if con is None:
+        return {}
+    try:
+        marks = ",".join("?" * len(ids))
+        return {int(r[0]): str(r[1]) for r in con.execute(
+            f"SELECT message_id, state FROM dispatch_attempts"
+            f" WHERE message_id IN ({marks})", ids)}
+    except sqlite3.Error:
+        return {}
+    finally:
+        con.close()
+
+
+def workers_report(agent: str, db: str | Path,
+                   runtime_dir: str | Path) -> list[dict[str, Any]]:
+    """Every live worker of this agent on this bridge, one entry per message:
+    pids, the attempt state, orphan (no supervisor is responsible for it any
+    more: its attempt already ended, or it never had one), freshness of
+    worker_<id>.out and the last heartbeat stage. Ids, numbers and the
+    worker's own short stage line only."""
+    wm = _workers_mod()
+    procs = wm.tagged(db, agent=agent)
+    if not procs:
+        return []
+    groups = wm.group_by_message(procs)
+    ids = sorted(groups)
+    states = _attempt_states(db, ids)
+    beats = _heartbeats(db, ids)
+    out = []
+    for mid in ids:
+        st = states.get(mid)
+        entry: dict[str, Any] = {
+            "message": mid, "pids": sorted(groups[mid]),
+            "attempt": st, "orphan": st != "spawned",
+            "output": wm.output_stat(runtime_dir, mid)}
+        if mid in beats:
+            entry["stage"] = beats[mid][0]
+            entry["stage_age_s"] = round(max(0.0, time.time() - beats[mid][1]),
+                                         1)
+        out.append(entry)
+    return out
+
+
+def status(agent: str, config: str, runtime_dir: str | Path,
+           db: str | Path | None = None) -> dict[str, Any]:
     """Machine-readable state for the MCP tool: ids and flags only, no payload.
 
     agent/enabled/running/pid/message/auto mean exactly what they meant before
@@ -878,6 +1039,10 @@ def status(agent: str, config: str, runtime_dir: str | Path) -> dict[str, Any]:
                        but `last` from it still is history worth showing,
       stage "idle"     it runs and has nothing in flight,
       otherwise        the stage in flight: received | supervising.
+
+    With db: `workers` lists live worker processes of this agent
+    (workers_report), and an idle listener next to an orphan reports stage
+    "orphan" — it is idle on purpose, because that worker still runs.
 
     `progress_state` is an additive diagnostic — null on the normal stages
     and otherwise unreadable | missing_file | no_format_version | stale_pid.
@@ -922,7 +1087,7 @@ def status(agent: str, config: str, runtime_dir: str | Path) -> dict[str, Any]:
         current = raw.get("current")
         stage = "idle" if not isinstance(current, dict) else str(
             current.get("stage") or "unknown")
-    return {
+    out = {
         "agent": agent,
         "enabled": not _is_disabled(rt, agent),
         "running": pid is not None,
@@ -934,12 +1099,29 @@ def status(agent: str, config: str, runtime_dir: str | Path) -> dict[str, Any]:
         "progress": current if isinstance(current, dict) else None,
         "last": (raw or {}).get("last"),
     }
+    if db is not None:
+        try:
+            out["workers"] = workers_report(agent, db, rt)
+        except Exception:  # noqa: BLE001 — status must never fail
+            out["workers"] = []
+        if stage in ("idle", "stopped") and any(
+                w["orphan"] for w in out["workers"]):
+            out["stage"] = "orphan" if stage == "idle" else stage
+    return out
 
 
 def _fmt_age(ts: float | None) -> str:
+    """Age of a past timestamp (epoch seconds)."""
     if not isinstance(ts, (int, float)):
         return "?"
-    d = max(0.0, time.time() - float(ts))
+    return _fmt_secs(time.time() - float(ts))
+
+
+def _fmt_secs(seconds: float | None) -> str:
+    """A duration in seconds, as 42s / 7m / 1.5h."""
+    if not isinstance(seconds, (int, float)):
+        return "?"
+    d = max(0.0, float(seconds))
     if d < 90:
         return f"{d:.0f}s"
     if d < 5400:
@@ -953,7 +1135,7 @@ def progress_line(agent: str, config: str, runtime_dir: str | Path,
     the last dispatch turned out to be. Same facts as status(), plus the
     sender of every message id mentioned (db given → `sender=` after the msg#).
     Names and ids only, never payload, prompt or tokens."""
-    st = status(agent, config, runtime_dir)
+    st = status(agent, config, runtime_dir, db)
     cur = st["progress"] if isinstance(st["progress"], dict) else None
     last = st["last"] if isinstance(st["last"], dict) else None
     ids = [m for m in ((cur or {}).get("message"), st["message"],
@@ -972,10 +1154,18 @@ def progress_line(agent: str, config: str, runtime_dir: str | Path,
         if cur.get("supervisor_pid"):
             parts.append(f"supervisor={cur['supervisor_pid']}")
         parts.append(f"for {_fmt_age(cur.get('since'))}")
+        parts += _worker_bits(st, cur.get("message"), runtime_dir, db)
     elif st["message"] is not None:
         # A listener without progress.json still tells us the id it is waiting
         # on through its state file; that stays worth showing.
         parts.append(_seg(st["message"]))
+    for w in st.get("workers") or []:
+        if w["orphan"]:
+            parts.append("|")
+            parts.append(f"orphan {_seg(w['message'])} pids="
+                         + ",".join(str(p) for p in w["pids"][:3])
+                         + f" attempt={w['attempt'] or '-'}")
+            parts += _worker_bits(st, w["message"], runtime_dir, db)
     if last is not None:
         bits = [_seg(last.get("message")),
                 f"result={last.get('result') or '?'}"]
@@ -990,6 +1180,35 @@ def progress_line(agent: str, config: str, runtime_dir: str | Path,
     elif not st["auto"]:
         parts.append("(auto off)")
     return " ".join(parts)
+
+
+def _worker_bits(st: dict[str, Any], mid: Any, runtime_dir: str | Path,
+                 db: str | Path | None) -> list[str]:
+    """Heartbeat of one worker for the progress line: how long ago it last
+    wrote output, and its own last stage line (report_progress)."""
+    if not isinstance(mid, int):
+        return []
+    entry = next((w for w in st.get("workers") or []
+                  if w["message"] == mid), None)
+    out_st = (entry or {}).get("output")
+    if out_st is None and entry is None:
+        try:
+            out_st = _workers_mod().output_stat(runtime_dir, mid)
+        except Exception:  # noqa: BLE001
+            out_st = None
+    bits = []
+    if out_st:
+        bits.append(f"out {_fmt_secs(out_st['age_s'])} ago")
+    stage = (entry or {}).get("stage")
+    age = (entry or {}).get("stage_age_s")
+    if stage is None and db is not None:
+        hb = _heartbeats(db, [mid]).get(mid)
+        if hb:
+            stage, age = hb[0], time.time() - hb[1]
+    if stage:
+        stage = " ".join(str(stage).split())[:80]
+        bits.append(f'stage "{stage}" {_fmt_secs(age)} ago')
+    return bits
 
 
 def ensure_listener(agent: str, db: str, config: str, runtime_dir: str,
@@ -1018,6 +1237,10 @@ def ensure_listener(agent: str, db: str, config: str, runtime_dir: str,
         stdout=subprocess.DEVNULL,
         stderr=subprocess.DEVNULL,
         start_new_session=True,  # the listener must outlive this MCP session
+        # Started from the bridge MCP server inside a worker, it would
+        # otherwise inherit that worker's tag and be stopped with it.
+        env=_workers_mod().untagged_env(env if env is not os.environ
+                                        else None),
     )
     # Daemon reaper: no zombie listener child while this process lives; a
     # daemon thread never blocks shutdown, and the detached listener keeps
@@ -1062,12 +1285,120 @@ def disable(agent: str, config: str, runtime_dir: str) -> dict[str, Any]:
     return status(agent, config, rt)
 
 
+# --------------------------------------------------------- worker control
+
+ADOPTABLE = ("timeout", "uncertain", "interrupted", "failed")
+
+
+def _message_recipient(db: str | Path, mid: int) -> str | None:
+    try:
+        con = _schema_mod().connect_readonly(db)
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+    if con is None:
+        return None
+    try:
+        row = con.execute("SELECT recipient FROM messages WHERE id = ?",
+                          (mid,)).fetchone()
+        return row[0] if row else None
+    finally:
+        con.close()
+
+
+def kill_worker(agent: str, db: str | Path, mid: int, by: str = "cli",
+                runtime_dir: str | Path | None = None) -> dict[str, Any]:
+    """Stop every process of the worker for message `mid` (TODO §5): TERM,
+    KILL after workers.KILL_GRACE_SECONDS. The attempt row is marked
+    note='killed:<by>' FIRST, so a supervisor still waiting for this worker
+    records the outcome without a dispatch-error notice — somebody asked for
+    this stop. Nothing is killed when the message is not this agent's."""
+    sm, wm = _schema_mod(), _workers_mod()
+    out: dict[str, Any] = {"agent": agent, "message": mid}
+    if _message_recipient(db, mid) != agent:
+        out["error"] = "not_this_agents_message"
+        return out
+    live = wm.tagged(db, agent=agent, message_id=mid)
+    if not live:
+        out.update({"signalled": [], "killed": [], "survivors": [],
+                    "status": "no_live_worker"})
+        return out
+    try:
+        con = sm.connect(db)
+        try:
+            sm.ensure_dispatch_schema(con)
+            row = con.execute("SELECT state FROM dispatch_attempts"
+                              " WHERE message_id = ?", (mid,)).fetchone()
+            if row is not None:
+                out["attempt"] = row[0]
+                con.execute("UPDATE dispatch_attempts SET note = ?"
+                            " WHERE message_id = ?", (f"killed:{by}", mid))
+                con.commit()
+        finally:
+            con.close()
+    except sqlite3.Error as exc:
+        out["db_error"] = type(exc).__name__
+    # Only tagged processes (and their descendants) are targets: the worker
+    # launcher carries the tag itself, and a recorded pid alone could belong
+    # to an unrelated process by now.
+    res = wm.stop_worker(db, mid)
+    out.update(res)
+    out["status"] = "stopped" if not res["survivors"] else "survivors"
+    if runtime_dir is not None:
+        _log(_runtime(runtime_dir), f"agent={agent} worker for message={mid}"
+             f" stopped by={by} signalled={len(res['signalled'])}"
+             f" survivors={len(res['survivors'])}")
+    return out
+
+
+def reattach(agent: str, db: str, config: str, runtime_dir: str | Path,
+             on_message: str, mid: int) -> dict[str, Any]:
+    """Re-attach a supervisor to an orphan worker of message `mid`: starts
+    `on_message.py --adopt <mid>` detached and reports whether it took the
+    worker over (attempt back in 'spawned'). Refuses when nothing is running
+    or the attempt is not in an ended state."""
+    rt = _runtime(runtime_dir)
+    out: dict[str, Any] = {"agent": agent, "message": mid}
+    if _message_recipient(db, mid) != agent:
+        out["status"] = "not_this_agents_message"
+        return out
+    if not _workers_mod().tagged(db, agent=agent, message_id=mid):
+        out["status"] = "no_live_worker"
+        return out
+    state = _attempt_states(db, [mid]).get(mid)
+    out["attempt"] = state
+    if state not in ADOPTABLE:
+        out["status"] = "not_adoptable"
+        return out
+    proc = subprocess.Popen(
+        [sys.executable, str(on_message), "--adopt", str(mid),
+         "--db", str(db), "--config", str(config), "--runtime-dir", str(rt)],
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL,
+        stderr=subprocess.DEVNULL, start_new_session=True,
+        env=_workers_mod().untagged_env())
+    threading.Thread(target=proc.wait, daemon=True).start()
+    _log(rt, f"agent={agent} reattach message={mid} adopter={proc.pid}")
+    end = time.monotonic() + ENABLE_WAIT_SECONDS
+    while time.monotonic() < end:
+        if _attempt_states(db, [mid]).get(mid) == "spawned":
+            out.update({"status": "adopted", "adopter_pid": proc.pid,
+                        "attempt": "spawned"})
+            return out
+        if proc.poll() is not None:
+            out.update({"status": "adopt_failed", "adopter_rc":
+                        proc.returncode})
+            return out
+        time.sleep(0.05)
+    out.update({"status": "started", "adopter_pid": proc.pid})
+    return out
+
+
 # ---------------------------------------------------------------------- CLI
 
 def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
     p = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     p.add_argument("action", choices=["run", "status", "enable", "disable",
-                                      "progress", "watch", "pending", "wait"])
+                                      "progress", "watch", "pending", "wait",
+                                      "orphans", "kill", "reattach"])
     p.add_argument("--agent", required=True, choices=sorted(AGENTS))
     p.add_argument("--db", default=str(DEFAULT_DB))
     p.add_argument("--config", default=str(DEFAULT_CONFIG))
@@ -1082,7 +1413,8 @@ def parse_args(argv: list[str] | None = None) -> argparse.Namespace:
                         " the first event of any of them ends the wait)")
     p.add_argument("--message", type=int, action="append", default=[],
                    help="with wait: legacy root task id whose reply to wait"
-                        " for (repeatable)")
+                        " for (repeatable); with kill/reattach: the message"
+                        " whose worker to stop / re-attach (exactly one)")
     p.add_argument("--timeout", type=float, default=WAIT_DEFAULT_TIMEOUT,
                    help="with wait: seconds before giving up (exit 2)")
     return p.parse_args(argv)
@@ -1094,8 +1426,27 @@ def main(argv: list[str] | None = None) -> int:
     if a.action == "run":
         return run(a.agent, a.db, a.config, rt, a.on_message)
     if a.action == "status":
-        print(json.dumps(status(a.agent, a.config, rt), ensure_ascii=False),
-              flush=True)
+        print(json.dumps(status(a.agent, a.config, rt, a.db),
+                         ensure_ascii=False), flush=True)
+    elif a.action == "orphans":
+        print(json.dumps({"agent": a.agent,
+                          "workers": workers_report(a.agent, a.db, rt)},
+                         ensure_ascii=False), flush=True)
+    elif a.action in ("kill", "reattach"):
+        if len(a.message) != 1:
+            print(json.dumps({"agent": a.agent, "error":
+                              "exactly one --message is required"}),
+                  flush=True)
+            return 1
+        if a.action == "kill":
+            doc = kill_worker(a.agent, a.db, a.message[0], "cli", rt)
+            ok = doc.get("status") in ("stopped", "no_live_worker")
+        else:
+            doc = reattach(a.agent, a.db, a.config, rt, a.on_message,
+                           a.message[0])
+            ok = doc.get("status") in ("adopted", "started")
+        print(json.dumps(doc, ensure_ascii=False), flush=True)
+        return 0 if ok else 1
     elif a.action == "progress":
         # Exactly one snapshot, always exit 0: a statusline calls this on a
         # timer and must never see a traceback or a nonzero status. Garbage

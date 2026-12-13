@@ -53,6 +53,19 @@ AGENTS = ("claude", "kimi", "local", "opencode")
 DEFAULT_AUTO = {"claude": True, "kimi": False, "local": True, "opencode": False}
 DEFAULT_MAX_AGE_SECONDS = 86400.0
 BUSY_TIMEOUT_MS = 5000
+# Worker wall-clock limit (supervisor) — the old fixed 55 min stays the
+# default; config.json worker_timeout_seconds overrides it, globally or per
+# agent. The claim lease a worker takes is its limit + LEASE_MARGIN, capped by
+# MAX_LEASE_SECONDS (server.py claim_message), so the largest allowed limit is
+# derived from that cap: the lease can never end before the worker may.
+MAX_LEASE_SECONDS = 14400.0
+LEASE_MARGIN_SECONDS = 600.0
+DEFAULT_WORKER_TIMEOUT = 3300.0
+MIN_WORKER_TIMEOUT = 60.0
+MAX_WORKER_TIMEOUT = MAX_LEASE_SECONDS - LEASE_MARGIN_SECONDS
+# A json-output client that printed its final result envelope but does not
+# exit is stopped after this grace instead of hanging until the timeout.
+DEFAULT_RESULT_EXIT_GRACE = 60.0
 
 # Byte-for-byte the table on_message.py used to create inline; additive only.
 DISPATCH_ATTEMPTS_DDL = """
@@ -64,6 +77,21 @@ CREATE TABLE IF NOT EXISTS dispatch_attempts (
     pid INTEGER,
     exit_code INTEGER,
     error_kind TEXT
+)
+"""
+# Added later, additively (ALTER TABLE ADD COLUMN when missing):
+#   changed_files — JSON list of paths the attempt changed (write check);
+#   note          — machine token from outside the supervisor: who stopped
+#                   or re-attached the worker (killed:<by>, reattached).
+DISPATCH_ATTEMPTS_EXTRA = (("changed_files", "TEXT"), ("note", "TEXT"))
+
+# Worker heartbeat (report_progress MCP tool): one short stage line per
+# message, overwritten. Read by listener progress; never task payload.
+WORKER_PROGRESS_DDL = """
+CREATE TABLE IF NOT EXISTS worker_progress (
+    message_id INTEGER PRIMARY KEY,
+    stage TEXT NOT NULL,
+    at REAL NOT NULL
 )
 """
 
@@ -165,6 +193,17 @@ def ensure_dispatch_schema(con: sqlite3.Connection, retries: int = 100) -> bool:
     for attempt in range(retries):
         try:
             con.execute(DISPATCH_ATTEMPTS_DDL)
+            cols = {r[1] for r in con.execute(
+                "PRAGMA table_info(dispatch_attempts)")}
+            for name, decl in DISPATCH_ATTEMPTS_EXTRA:
+                if name not in cols:
+                    try:
+                        con.execute(f"ALTER TABLE dispatch_attempts"
+                                    f" ADD COLUMN {name} {decl}")
+                    except sqlite3.OperationalError as exc:
+                        if "duplicate column" not in str(exc).lower():
+                            raise
+            con.execute(WORKER_PROGRESS_DDL)
             con.commit()
             return True
         except sqlite3.OperationalError as exc:
@@ -176,17 +215,51 @@ def ensure_dispatch_schema(con: sqlite3.Connection, retries: int = 100) -> bool:
 
 # ------------------------------------------------------------------- config
 
+def clean_paths(raw: Any) -> list[str]:
+    """Absolute, existing-or-not directory paths from a config list; '~' is
+    expanded, anything else that is not an absolute path is dropped (a
+    relative path would mean something different in every worker cwd)."""
+    if not isinstance(raw, list):
+        return []
+    out: list[str] = []
+    for item in raw:
+        if not isinstance(item, str) or not item.strip():
+            continue
+        p = os.path.normpath(os.path.expanduser(item.strip()))
+        if os.path.isabs(p) and p != "/" and p not in out:
+            out.append(p)
+    return out
+
+
+def _seconds(raw: Any, default: float, lo: float, hi: float) -> float:
+    if isinstance(raw, (int, float)) and not isinstance(raw, bool) and raw > 0:
+        return max(lo, min(float(raw), hi))
+    return default
+
+
 def load_dispatch_config(path: str | Path) -> tuple[dict[str, Any], str | None]:
     """Read systemd/config.json. Returns (config, error_kind).
 
-    config = {"auto": {agent: bool}, "max_age_seconds": float}. A missing
-    file means defaults (claude automated, kimi not). A malformed file
-    automates nothing — fail closed — and error_kind names the exception type
-    (never the content, which could be anything). A missing or invalid
-    dispatch_max_age_seconds falls back to the default.
+    config = {"auto": {agent: bool}, "max_age_seconds": float,
+    "worker_timeout": {agent: float}, "result_exit_grace": float,
+    "write_paths": [abs dir], "read_paths": [abs dir],
+    "kill_on_cancel": bool, "write_check": bool}. A missing file means
+    defaults (claude automated, kimi not). A malformed file automates nothing — fail closed —
+    and error_kind names the exception type (never the content, which could
+    be anything). Any other key that is missing or invalid falls back to its
+    default on its own.
+
+    worker_timeout_seconds is a number (every agent) or an object
+    {agent: number, "default": number}.
     """
-    cfg: dict[str, Any] = {"auto": dict(DEFAULT_AUTO),
-                           "max_age_seconds": DEFAULT_MAX_AGE_SECONDS}
+    cfg: dict[str, Any] = {
+        "auto": dict(DEFAULT_AUTO),
+        "max_age_seconds": DEFAULT_MAX_AGE_SECONDS,
+        "worker_timeout": {a: DEFAULT_WORKER_TIMEOUT for a in AGENTS},
+        "result_exit_grace": DEFAULT_RESULT_EXIT_GRACE,
+        "write_paths": [], "read_paths": [], "kill_on_cancel": True,
+        "write_check": True,
+    }
     try:
         raw = json.loads(Path(path).read_text(encoding="utf-8"))
     except FileNotFoundError:
@@ -205,6 +278,25 @@ def load_dispatch_config(path: str | Path) -> tuple[dict[str, Any], str | None]:
     age = raw.get("dispatch_max_age_seconds")
     if isinstance(age, (int, float)) and not isinstance(age, bool) and age > 0:
         cfg["max_age_seconds"] = float(age)
+    wt = raw.get("worker_timeout_seconds")
+    if isinstance(wt, dict):
+        base = _seconds(wt.get("default"), DEFAULT_WORKER_TIMEOUT,
+                        MIN_WORKER_TIMEOUT, MAX_WORKER_TIMEOUT)
+        cfg["worker_timeout"] = {
+            a: _seconds(wt.get(a), base, MIN_WORKER_TIMEOUT,
+                        MAX_WORKER_TIMEOUT) for a in AGENTS}
+    else:
+        base = _seconds(wt, DEFAULT_WORKER_TIMEOUT, MIN_WORKER_TIMEOUT,
+                        MAX_WORKER_TIMEOUT)
+        cfg["worker_timeout"] = {a: base for a in AGENTS}
+    cfg["result_exit_grace"] = _seconds(
+        raw.get("result_exit_grace_seconds"), DEFAULT_RESULT_EXIT_GRACE,
+        5.0, 3600.0)
+    cfg["write_paths"] = clean_paths(raw.get("write_paths"))
+    cfg["read_paths"] = clean_paths(raw.get("read_paths"))
+    for key in ("kill_on_cancel", "write_check"):
+        if isinstance(raw.get(key), bool):
+            cfg[key] = raw[key]
     return cfg, None
 
 
