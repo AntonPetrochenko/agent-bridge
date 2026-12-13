@@ -1,6 +1,6 @@
 # TOOLS.md — инструментарий agent_bridge
 
-Полный справочник по всем инструментам локального MCP-моста между тремя агентами (Claude Code / cclocal, Kimi CLI и oclocal / OpenClaude на локальной модели). Обзорная документация — в [README.md](README.md), список известных ограничений — в [TODO.md](TODO.md). Файл описывает поведение текущего HEAD; изменения в работе помечены.
+Полный справочник по всем инструментам локального MCP-моста между четырьмя агентами (Claude Code / cclocal, Kimi CLI, oclocal / OpenClaude на локальной модели и OpenCode 2 / opencode). Обзорная документация — в [README.md](README.md), список известных ограничений — в [TODO.md](TODO.md). Файл описывает поведение текущего HEAD; изменения в работе помечены.
 
 ## Состав
 
@@ -9,16 +9,19 @@ Claude Code сессия ── MCP stdio ──► server.py (AGENT_ID=claude) 
                                                                   ├──► bridge.db (SQLite, WAL)
 Kimi CLI сессия ───── MCP stdio ──► server.py (AGENT_ID=kimi) ───┤
                                                                   │
-OpenClaude сессия ── MCP stdio ──► server.py (AGENT_ID=local) ───┘
+OpenClaude сессия ── MCP stdio ──► server.py (AGENT_ID=local) ───┤
+                                                                  │
+OpenCode 2 сессия ── MCP stdio ──► server.py (AGENT_ID=opencode) ┘
                                        ▲  autostart при загрузке MCP
                              systemd/listener.py   (по одному на агента, flock-синглтон)
                                        │  scan → dispatch → wait
                              systemd/on_message.py (one-shot supervisor на сообщение)
                                        │
-              cclocal_headless.sh / kimi_headless.sh / oclocal_headless.sh → headless worker
+              cclocal_headless.sh / kimi_headless.sh / oclocal_headless.sh /
+              opencode_headless.sh → headless worker
 ```
 
-Два слоя: **MCP-слой** (`server.py`, 10 инструментов, все правила протокола на стороне SQLite) и **слой доставки** (`systemd/`: listener → supervisor → launcher → worker). Sender identity берётся из env `AGENT_ID` ∈ `{claude, kimi, local}`; аргументы инструментов не могут её подменить. Имена `cclocal`/`oclocal` — только launcher/префиксы отчётов соответствующих сторон, `AGENT_ID=cclocal` отклоняется.
+Два слоя: **MCP-слой** (`server.py`, 10 инструментов, все правила протокола на стороне SQLite) и **слой доставки** (`systemd/`: listener → supervisor → launcher → worker). Sender identity берётся из env `AGENT_ID` ∈ `{claude, kimi, local, opencode}`; аргументы инструментов не могут её подменить. Имена `cclocal`/`oclocal` — только launcher/префиксы отчётов соответствующих сторон, `AGENT_ID=cclocal` отклоняется.
 
 ---
 

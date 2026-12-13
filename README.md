@@ -29,22 +29,24 @@ The reference Claude Code setup runs the Claude-side worker against **Strata**, 
 ## How it works
 
 ```text
-Claude Code session ── MCP stdio ──► server.py (AGENT_ID=claude) ─┐
+Claude Code session ── MCP stdio ──► server.py (AGENT_ID=claude) ──┐
 OpenClaude session ─── MCP stdio ──► server.py (AGENT_ID=local) ──┼──► bridge.db
-Kimi CLI session ───── MCP stdio ──► server.py (AGENT_ID=kimi) ───┘
+Kimi CLI session ───── MCP stdio ──► server.py (AGENT_ID=kimi) ──┤
+OpenCode 2 session ─── MCP stdio ──► server.py (AGENT_ID=opencode) ┘
                                         ▲
                                         │ scan / dispatch
                               systemd/listener.py
                                         │
                               systemd/on_message.py
                                         │
-                  one-shot Claude, Kimi or OpenClaude worker
+                  one-shot Claude, Kimi, OpenClaude or OpenCode worker
               (cclocal_headless.sh / kimi_headless.sh /
               oclocal_headless.sh → OpenClaude on the local model
-              through the OpenAI-compatible llama-server/Strata endpoint)
+              through the OpenAI-compatible llama-server/Strata endpoint,
+              or opencode_headless.sh → OpenCode 2)
 ```
 
-Each MCP server process derives its sender identity from `AGENT_ID`; tool arguments cannot impersonate another sender. All three sessions point at the same `bridge.db`, each with its own value of `AGENT_ID`. Agent ids are fixed (`claude`, `kimi` and `local`, `AGENTS` in `server.py`); the names `cclocal` and `oclocal` elsewhere in this README are only the local launcher/integration names and the report prefixes for the `claude` and `local` sides — `AGENT_ID=cclocal` and `AGENT_ID=oclocal` are rejected.
+Each MCP server process derives its sender identity from `AGENT_ID`; tool arguments cannot impersonate another sender. All sessions point at the same `bridge.db`, each with its own value of `AGENT_ID`. Agent ids are fixed (`claude`, `kimi`, `local` and `opencode`, `AGENTS` in `server.py`); the names `cclocal` and `oclocal` elsewhere in this README are only the local launcher/integration names and the report prefixes for the `claude` and `local` sides — `AGENT_ID=cclocal` and `AGENT_ID=oclocal` are rejected.
 
 Interactive MCP sessions do not receive push notifications: an active agent checks `receive_messages` when it is already running. The optional listener adds the headless path: it scans the database, runs `on_message.py` for one dispatchable message and waits until that supervisor exits before scanning again.
 
