@@ -55,10 +55,14 @@ DEFAULT_MAX_AGE_SECONDS = 86400.0
 BUSY_TIMEOUT_MS = 5000
 # Worker wall-clock limit (supervisor) — the old fixed 55 min stays the
 # default; config.json worker_timeout_seconds overrides it, globally or per
-# agent. Capped so the claim lease (server MAX_LEASE_SECONDS) still covers it.
+# agent. The claim lease a worker takes is its limit + LEASE_MARGIN, capped by
+# MAX_LEASE_SECONDS (server.py claim_message), so the largest allowed limit is
+# derived from that cap: the lease can never end before the worker may.
+MAX_LEASE_SECONDS = 14400.0
+LEASE_MARGIN_SECONDS = 600.0
 DEFAULT_WORKER_TIMEOUT = 3300.0
 MIN_WORKER_TIMEOUT = 60.0
-MAX_WORKER_TIMEOUT = 14000.0
+MAX_WORKER_TIMEOUT = MAX_LEASE_SECONDS - LEASE_MARGIN_SECONDS
 # A json-output client that printed its final result envelope but does not
 # exit is stopped after this grace instead of hanging until the timeout.
 DEFAULT_RESULT_EXIT_GRACE = 60.0

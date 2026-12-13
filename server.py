@@ -44,9 +44,6 @@ POLL_INTERVAL_SECONDS = 0.25
 MIN_TIMEOUT_SECONDS = 1.0
 MAX_TIMEOUT_SECONDS = 3600.0
 MIN_LEASE_SECONDS = 30.0
-# Long enough for a headless worker on a long worker_timeout_seconds
-# (systemd/schema.py caps that at 14000 s) to hold its claim to the end.
-MAX_LEASE_SECONDS = 14400.0
 MAX_STAGE_CHARS = 80
 DEFAULT_MAX_TURNS = 6
 MIN_MAX_TURNS = 2
@@ -70,6 +67,10 @@ def _load_by_path(name: str, path: Path) -> Any:
 
 # Shared dispatcher core: WAL recipe and the 0600 log handler.
 _schema = _load_by_path("agent_bridge_schema", SCHEMA_PY)
+# Long enough for a headless worker on a long worker_timeout_seconds to
+# hold its claim to the end; one constant shared with the supervisor
+# (systemd/schema.py derives the largest worker limit from it).
+MAX_LEASE_SECONDS = float(_schema.MAX_LEASE_SECONDS)
 
 
 def _setup_logging() -> logging.Logger:

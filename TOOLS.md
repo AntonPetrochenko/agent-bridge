@@ -211,7 +211,7 @@ on_message.py [message_id] [--recover] [--adopt N] [--auto]
 - Сверка записи: до и после воркера — `git status` рабочего каталога и `write_paths` (хеши содержимого и HEAD); список изменённых файлов пишется в `dispatch_attempts.changed_files`. Если строка `files:` отчёта не сходится с диском (blocked/none при изменениях, файлы без изменений, изменения вне списка) — notice `<prefix>:<id>:write-check`.
 - Уведомлений нет, если диалог уже `cancelled`/`completed` или воркера остановили по запросу (`note` начинается с `killed`).
 - `write_paths`/`read_paths` и `allow_write` диалога: для `claude`/`local` — `--add-dir` и правила `Edit/Write/MultiEdit(//<каталог>/**)`, для `opencode` — `AGENT_BRIDGE_WRITE_PATHS`/`AGENT_BRIDGE_READ_PATHS` (лаунчер добавляет правила `external_directory`/`read`/`edit`), для всех — строка в промпте.
-- `--adopt N` — взять под надзор живого воркера, чья попытка уже закончилась (`timeout/uncertain/interrupted/failed`): попытка → `spawned` с pid живого процесса, `note=reattached`; диалог, замороженный этим сбоем, снова `active` (переход `reattached`), если не истёк; старый notice подтверждается; дальше — ожидание и классификация как у обычного запуска (уведомление при сбое — `<prefix>:<id>:adopt-error`). Код 2 — брать нечего.
+- `--adopt N` — взять под надзор живого воркера, чья попытка уже закончилась (`timeout/uncertain/interrupted/failed`), со сверкой записи от момента подхвата (правки до него не видны, поэтому проверяются только неотмеченные в отчёте изменения): попытка → `spawned` с pid живого процесса, `note=reattached`; диалог, замороженный этим сбоем, снова `active` (переход `reattached`), если не истёк; старый notice подтверждается; дальше — ожидание и классификация как у обычного запуска (уведомление при сбое — `<prefix>:<id>:adopt-error`). Код 2 — брать нечего.
 
 - `--auto` — автоматический режим: гейт `config.json auto.<recipient>` + диспатчатся только корневые задачи (legacy, `reply_to IS NULL) и `task`/`result` активных неистёкших диалогов; `notice` никогда никого не будит.
 - без `--auto` — ручной запуск (это и есть «решение человека»), гейты обходятся сознательно.
@@ -260,7 +260,7 @@ on_message.py [message_id] [--recover] [--adopt N] [--auto]
 
 ## 7. Конфигурация и окружение
 
-- `systemd/config.json` — гейт `auto`: `{"auto": {"claude": true, "kimi": false, "local": true, "opencode": false}}`; listener перечитывает каждый скан. `auto.kimi` осознанно `false` (см. §4). Остальные ключи (все необязательные): `dispatch_max_age_seconds`, `worker_timeout_seconds` (число или `{"default": N, "<агент>": N}`, 60…14000), `result_exit_grace_seconds` (60), `write_paths`, `read_paths` (абсолютные каталоги, `~` раскрывается), `kill_on_cancel` (true), `write_check` (true). Ошибка в одном из них даёт значение по умолчанию только для него.
+- `systemd/config.json` — гейт `auto`: `{"auto": {"claude": true, "kimi": false, "local": true, "opencode": false}}`; listener перечитывает каждый скан. `auto.kimi` осознанно `false` (см. §4). Остальные ключи (все необязательные): `dispatch_max_age_seconds`, `worker_timeout_seconds` (число или `{"default": N, "<агент>": N}`, 60…13800 — потолок lease 14400 минус запас 600, одна константа в `schema.py`), `result_exit_grace_seconds` (60), `write_paths`, `read_paths` (абсолютные каталоги, `~` раскрывается), `kill_on_cancel` (true), `write_check` (true). Ошибка в одном из них даёт значение по умолчанию только для него.
 - `.mcp.json` (проектный, gitignored) — регистрация MCP-сервера: `uv run --directory <bridge> python server.py` + env `AGENT_ID`.
 - `AGENT_ID` ∈ `{claude, kimi, local}` — личность процесса; без него инструменты отказывают.
 - `AGENT_BRIDGE_AUTO_LISTEN=0` — запрет autostart listener'а при загрузке MCP (на явный `enable` не влияет).
@@ -269,7 +269,7 @@ on_message.py [message_id] [--recover] [--adopt N] [--auto]
 
 ## 8. Тесты
 
-- `uv run python systemd/test_dispatcher.py` — безопасный набор (86 тестов): реальные `listener.py`/`on_message.py` против временных БД и фейковых лаунчеров/воркеров. Плоский скрипт без pytest: реестр `tests`, финал `ALL PASSED (N tests)`. Принятие — два зелёных прогона подряд. Одиночный тест:
+- `uv run python systemd/test_dispatcher.py` — безопасный набор (87 тестов): реальные `listener.py`/`on_message.py` против временных БД и фейковых лаунчеров/воркеров. Плоский скрипт без pytest: реестр `tests`, финал `ALL PASSED (N tests)`. Принятие — два зелёных прогона подряд. Одиночный тест:
   `uv run python -c "import sys; sys.path.insert(0,'systemd'); import test_dispatcher as t; t.run_test(t.test_NN_name); sys.exit(1 if t.FAILURES else 0)"`
 - `test_bridge.py` — **деструктивный** E2E: удаляет и пересоздаёт `bridge.db`. Только в одноразовой копии репозитория, никогда на живой базе.
 

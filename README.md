@@ -431,7 +431,7 @@ Long headless runs (30–60+ minutes on a local model) used to fail in four ways
 }
 ```
 
-- `worker_timeout_seconds` — the worker wall-clock limit, a number or per agent with a `default` (60…14000 s; the old fixed 3300 s stays the default). The claim lease in the worker prompt and the listener's own watchdog follow it, so a longer limit never strands the worker or its supervisor.
+- `worker_timeout_seconds` — the worker wall-clock limit, a number or per agent with a `default` (60…13800 s — the claim lease cap of 14400 s minus a 600 s margin, both from one constant in `schema.py`; the old fixed 3300 s stays the default). The claim lease in the worker prompt and the listener's own watchdog follow it, so a longer limit never strands the worker or its supervisor.
 - `result_exit_grace_seconds` — a `claude`/`local` worker whose final JSON answer is already in its output but whose process does not exit is stopped after this grace; the attempt is then classified by its protocol evidence (`error_kind=hung_after_result`), not by the wall-clock limit.
 - `write_paths` — directories outside the project where headless workers may write. Claude Code and OpenClaude workers get `--add-dir` plus `Edit/Write/MultiEdit(//<dir>/**)` rules, OpenCode workers `external_directory`/`edit` allow rules (the `.env` denials stay in force). Kimi CLI has no allowlist: it is only told about them. `start_conversation(allow_write=[...])` adds directories for one dialogue (absolute existing directories; `/` and the home directory itself are refused).
 - `read_paths` — directories workers may read, e.g. a fixed place for ticket screenshots and other attachments, so they never have to be copied into a repository (and risk being committed).
@@ -452,7 +452,7 @@ uv run python systemd/listener.py kill     --agent local --message 785
 uv run python systemd/listener.py reattach --agent local --message 785
 ```
 
-`kill` marks the attempt `note=killed:<by>` before signalling, so no dispatch-error notice follows a stop somebody asked for. `reattach` starts `on_message.py --adopt <id>`: the attempt goes back to `spawned` with the live pid, a dialogue frozen by that failure is re-opened (transition `reattached`) so the worker's result can still be sent, the stale dispatch notice is acknowledged, and the worker is supervised to the end and classified like a normal run. Over MCP the same actions are `listener(action="workers"|"kill"|"reattach", message_id=N)`, allowed to the sender and to the recipient of that message.
+`kill` marks the attempt `note=killed:<by>` before signalling, so no dispatch-error notice follows a stop somebody asked for. `reattach` starts `on_message.py --adopt <id>`: the attempt goes back to `spawned` with the live pid, a dialogue frozen by that failure is re-opened (transition `reattached`) so the worker's result can still be sent, the stale dispatch notice is acknowledged, and the worker is supervised to the end and classified like a normal run, with a write check from the moment of adoption (edits made before it are invisible, so only unreported changes are flagged). Over MCP the same actions are `listener(action="workers"|"kill"|"reattach", message_id=N)`, allowed to the sender and to the recipient of that message.
 
 ### What the manager receives
 
@@ -561,7 +561,7 @@ uv run python systemd/test_dispatcher.py
 
 `test_bridge.py` is a destructive end-to-end test that deletes and recreates `bridge.db`. Run it only in a disposable copy of the project before live traffic, never against a database containing real messages.
 
-Current safe suite: 86 dispatcher tests, including a deterministic stress test for concurrent supervisors against a non-WAL database held by a writer.
+Current safe suite: 87 dispatcher tests, including a deterministic stress test for concurrent supervisors against a non-WAL database held by a writer.
 
 `systemd/schema.py` is the shared core of the dispatcher: DDL, the connection recipe, the `config.json` reader and the single definition of the dispatch set used by both the listener and `--recover`. Change dispatch rules there, not in the callers. `systemd/workers.py` owns everything about worker processes: the environment tag, finding and stopping them, reading the final answer from their output, and the git snapshots of the write check.
 

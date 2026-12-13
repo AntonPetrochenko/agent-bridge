@@ -417,29 +417,50 @@ def changed_files(before: dict[str, Any], after: dict[str, Any]) -> list[str]:
 _NONE_WORDS = {"", "none", "нет", "-", "—", "n/a", "ничего", "no"}
 
 
-def reported_files(report: str | None) -> list[str] | None:
-    """Entries of the `files:` line of a worker report, [] for "none", None
-    when the report has no such line at all."""
+_PATHLIKE = re.compile(r"/|\.[A-Za-z0-9_]{1,10}$")
+_BAREWORD = re.compile(r"^[\w][\w./-]*$")
+
+
+def parse_files(report: str | None) -> tuple[str, list[str]]:
+    """The `files:` line of a worker report: ("missing", []) when there is
+    no such line, ("none", []) for "none"/"нет", ("list", [paths]) and
+    ("unparsed", []) when the line holds something that is not a path list
+    ("см. выше", prose) — then nothing can be judged from it.
+
+    Only one line is read, paths separated by commas or semicolons (the
+    report format asks for exactly that). A piece of several words keeps
+    only its path-like tokens; a parenthesised remark is dropped."""
     if not report:
-        return None
+        return "missing", []
     for line in report.splitlines():
         s = line.strip().lstrip("-*• ").strip()
-        if s.lower().startswith("files:"):
-            body = s.split(":", 1)[1].strip()
-            if body.lower().strip(" .") in _NONE_WORDS:
-                return []
-            out = []
-            for piece in re.split(r"[,;]", body):
-                piece = re.sub(r"\(.*?\)", "", piece).strip()
-                toks = piece.split()
-                if len(toks) > 1:
-                    toks = [t for t in toks if "/" in t or "." in t]
-                for t in toks:
-                    t = t.strip("`'\"").strip()
-                    if t and t.lower() not in _NONE_WORDS:
-                        out.append(t)
-            return out
-    return None
+        if not s.lower().startswith("files:"):
+            continue
+        body = s.split(":", 1)[1].strip()
+        if body.lower().strip(" .") in _NONE_WORDS:
+            return "none", []
+        out: list[str] = []
+        for piece in re.split(r"[,;]", body):
+            piece = re.sub(r"\(.*?\)", "", piece).strip()
+            toks = [t.strip("`'\"") for t in piece.split()]
+            if len(toks) == 1:
+                keep = [t for t in toks if _BAREWORD.match(t)
+                        and not t.endswith(".")]
+            else:
+                keep = [t for t in toks if _PATHLIKE.search(t)
+                        and not t.endswith(".")]
+            out += [t for t in keep if t.lower() not in _NONE_WORDS]
+        return ("list", out) if out else ("unparsed", [])
+    return "missing", []
+
+
+def reported_files(report: str | None) -> list[str] | None:
+    """Paths of the `files:` line; [] for none; None when the line is
+    missing or cannot be read as a path list."""
+    status, paths = parse_files(report)
+    if status in ("missing", "unparsed"):
+        return None
+    return paths
 
 
 def _matches(entry: str, path: str) -> bool:
@@ -452,17 +473,24 @@ def _matches(entry: str, path: str) -> bool:
 
 
 def write_check(report: str | None, blocked: bool,
-                changed: list[str]) -> str | None:
+                changed: list[str], partial: bool = False) -> str | None:
     """Compare what the worker SAID it wrote with what changed on disk.
-    Returns a one-line warning or None when the two agree. Paths only."""
-    listed = reported_files(report)
+    Returns a one-line warning or None when the two agree. Paths only.
+
+    partial: the "before" snapshot was taken mid-run (a re-attached
+    worker), so files it edited earlier are invisible — only "changed but
+    not reported" can be judged, never "reported but unchanged"."""
+    status, listed = parse_files(report)
     if blocked and changed:
         return ("отчёт blocked/не применено, но файлы на диске изменены")
-    if listed is None:
+    if status == "unparsed":
+        return None  # prose instead of paths: nothing to compare, no noise
+    if status == "missing":
         return ("в отчёте нет строки files:, а файлы изменены"
                 if changed else None)
     if listed and not changed:
-        return "отчёт перечисляет файлы, но на диске ничего не изменилось"
+        return None if partial else \
+            "отчёт перечисляет файлы, но на диске ничего не изменилось"
     if not listed and changed:
         return "отчёт files: none, но файлы на диске изменены"
     unreported = [c for c in changed if not any(_matches(e, c)
@@ -470,6 +498,6 @@ def write_check(report: str | None, blocked: bool,
     if unreported:
         return "изменены файлы, которых нет в отчёте"
     phantom = [e for e in listed if not any(_matches(e, c) for c in changed)]
-    if phantom:
+    if phantom and not partial:
         return "в отчёте есть файлы, которые не изменились"
     return None

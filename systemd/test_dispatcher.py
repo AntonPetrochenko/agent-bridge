@@ -4032,7 +4032,8 @@ def test_89_orphan_visible_gates_listener_and_reattach(d: Path):
     # worker kept running. status shows it, the listener starts nothing
     # next to it, and reattach supervises it to a delivered result.
     db = new_db(d)
-    cfg = write_cfg(d)
+    repo = _git_repo(d / "repo")
+    cfg = cfg_doc(d, write_paths=[str(repo)])
     rt = d / "runtime"
     rt.mkdir(parents=True, exist_ok=True)
     cid, mid = seed_conv(db, initiator="kimi", recipient="claude")
@@ -4053,10 +4054,12 @@ def test_89_orphan_visible_gates_listener_and_reattach(d: Path):
     script = (
         f"db = {str(db)!r}\n"
         f"while not os.path.exists({str(go)!r}): time.sleep(0.2)\n"
+        f"open({str(repo / 'late.txt')!r}, 'w').write('edit after adopt')\n"
         "c = sqlite3.connect(db, timeout=5)\n"
         f"c.execute(\"INSERT INTO messages (sender, recipient, text, reply_to,"
         f" created_at, dedup_key, conversation_id, kind, turn) VALUES"
-        f" ('claude','kimi','done: ok', {mid}, ?, 'cclocal:{mid}:result',"
+        f" ('claude','kimi','done: ok\\nfiles: none', {mid}, ?,"
+        f" 'cclocal:{mid}:result',"
         f" {cid}, 'result', 2)\", (time.time(),))\n"
         f"c.execute('UPDATE messages SET acknowledged=1 WHERE id={mid}')\n"
         "c.commit()\nsys.exit(0)\n")
@@ -4106,6 +4109,17 @@ def test_89_orphan_visible_gates_listener_and_reattach(d: Path):
         check("note kept", q1(db, "SELECT note, error_kind FROM"
                                   " dispatch_attempts WHERE message_id=?",
                               mid) == ("reattached", "reattached"))
+        # Review follow-up: --adopt runs the write check too, from the moment
+        # of adoption (earlier edits are invisible, so it is partial).
+        ch = q1(db, "SELECT changed_files FROM dispatch_attempts"
+                    " WHERE message_id=?", mid)[0]
+        check("adopted attempt stores changed_files",
+              json.loads(ch or "[]") == [str(repo / "late.txt")], str(ch))
+        wc = q1(db, "SELECT text FROM messages WHERE dedup_key=?",
+                f"cclocal:{mid}:write-check")
+        check("partial write-check notice after adopt", wc is not None
+              and "С момента reattach" in wc[0] and "late.txt" in wc[0],
+              str(wc))
         check("listener resumes after the orphan is gone",
               wait_for(lambda: sup_log.exists()
                        and str(other) in sup_log.read_text(), 15),
@@ -4321,6 +4335,54 @@ def test_92_write_grants_reach_the_worker(d: Path):
           and f"Edit(/{repo}/**)" in argv, argv)
 
 
+def test_93_review_followups(d: Path):
+    # Code-review follow-ups on the worker-control change.
+    sm = _load_schema_mod()
+    import importlib.util
+    spec = importlib.util.spec_from_file_location("t93_om", ON_MESSAGE)
+    om = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(om)
+    # Lease always outlasts the largest allowed worker limit; one constant.
+    top = sm.MAX_WORKER_TIMEOUT
+    check("lease > largest worker limit", om._lease_seconds(top) > top,
+          f"{om._lease_seconds(top)} vs {top}")
+    check("lease never above the server cap",
+          om._lease_seconds(10 ** 9) <= sm.MAX_LEASE_SECONDS)
+    capped = cfg_doc(d, worker_timeout_seconds=10 ** 9)
+    t = sm.load_dispatch_config(capped)[0]["worker_timeout"]["claude"]
+    check("configured limit clamps under the lease",
+          om._lease_seconds(t) > t, str(t))
+    server = import_server(d / "server_errors.log")
+    check("server lease cap is the shared constant",
+          server.MAX_LEASE_SECONDS == sm.MAX_LEASE_SECONDS)
+    # files: parsing — prose is not a path list and raises no warning.
+    wm = _load_workers_mod()
+    check("prose -> unparsed, no write-check noise",
+          wm.parse_files("files: см. список выше") == ("unparsed", [])
+          and wm.write_check("files: см. список выше", False,
+                             ["/r/a.py"]) is None)
+    check("bare file names and remarks",
+          wm.parse_files("files: Makefile, src/x.php (новый)")
+          == ("list", ["Makefile", "src/x.php"]))
+    check("partial check never says 'listed but unchanged'",
+          wm.write_check("files: a.py", False, [], partial=True) is None
+          and wm.write_check("files: a.py", False, []) is not None)
+    check("report format asks for one line of paths",
+          "одной строкой: пути изменённых файлов через запятую"
+          in om._REPORT_FORMAT)
+    # Ages: a duration is formatted as a duration, a timestamp as its age.
+    spec = importlib.util.spec_from_file_location("t93_l", LISTENER)
+    lm = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lm)
+    check("_fmt_secs takes seconds", lm._fmt_secs(42) == "42s"
+          and lm._fmt_secs(600) == "10m" and lm._fmt_secs(None) == "?")
+    check("_fmt_age takes a timestamp",
+          lm._fmt_age(time.time() - 600) == "10m")
+    # The /proc scan runs at most every BUSY_POLL_SECONDS (and right after
+    # a dispatch); test_89 covers that it still gates dispatch in time.
+    check("orphan scan throttled", lm.BUSY_POLL_SECONDS >= 5.0)
+
+
 def main() -> int:
     print(f"tmp: {TMP}")
     tests = [
@@ -4410,6 +4472,7 @@ def main() -> int:
         test_90_cancel_stops_worker_and_clears_notices,
         test_91_report_progress_heartbeat,
         test_92_write_grants_reach_the_worker,
+        test_93_review_followups,
     ]
     try:
         for fn in tests:

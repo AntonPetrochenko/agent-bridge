@@ -123,7 +123,6 @@ STATE_UNCERTAIN = "uncertain"
 NOTIFY_STATES = {STATE_FAILED, STATE_TIMEOUT, STATE_INTERRUPTED, STATE_UNCERTAIN}
 
 WORKER_TIMEOUT_SECONDS = 3300.0  # default; config.json worker_timeout_seconds
-MAX_LEASE_SECONDS = 14400        # server.py claim_message cap
 WATCH_SECONDS = 1.0              # supervisor poll while the worker runs
 ENVELOPE_CHECK_SECONDS = 5.0     # how often the output tail is inspected
 RECOVERED_TEXT_CHARS = 8000      # recovered final answer cap
@@ -458,7 +457,9 @@ def _lease_seconds(timeout: float) -> int:
     """Claim lease for the worker: never shorter than the old fixed hour and
     always longer than the worker may run, so the claim cannot lapse while
     the worker is still working (server cap MAX_LEASE_SECONDS)."""
-    return int(min(MAX_LEASE_SECONDS, max(3600.0, timeout + 600.0)))
+    sm = _schema_mod()
+    return int(min(sm.MAX_LEASE_SECONDS,
+                   max(3600.0, timeout + sm.LEASE_MARGIN_SECONDS)))
 
 
 def _heartbeat_text(mid: str) -> str:
@@ -560,9 +561,9 @@ def _protocol_text(recipient: str, sender: str, conversation_id: int | None,
 _REPORT_FORMAT = (
     "отчёт строго по строкам, коротко — его читает ревьюер:\n"
     "     done: <итог одной строкой>\n"
-    "     files: <изменённые файлы через запятую или none; перед отчётом\n"
-    "       сверь по git status --short — диспетчер сравнит этот список\n"
-    "       с фактическими изменениями на диске>\n"
+    "     files: <одной строкой: пути изменённых файлов через запятую\n"
+    "       или none; перед отчётом сверь по git status --short —\n"
+    "       диспетчер сравнит этот список с изменениями на диске>\n"
     "     check: <команда проверки> -> <итог одной строкой>\n"
     "     not done: <что не удалось или none>"
 )
@@ -1240,7 +1241,7 @@ def _snapshot(plan: Plan, args: argparse.Namespace,
 
 def _write_check(con: sqlite3.Connection, row: tuple, before: dict | None,
                  args: argparse.Namespace, plan: Plan, state: str,
-                 log: logging.Logger) -> None:
+                 log: logging.Logger, partial: bool = False) -> None:
     """Compare the files changed on disk during the attempt with what the
     worker reported (TODO §2). The changed list is stored on the attempt row
     either way; a mismatch is also told to the sender as a notice — the
@@ -1266,7 +1267,7 @@ def _write_check(con: sqlite3.Connection, row: tuple, before: dict | None,
         report and report.lstrip().lower().startswith("blocked"))
     if report is None and not changed:
         return
-    warning = wm.write_check(report, blocked, changed)
+    warning = wm.write_check(report, blocked, changed, partial)
     if warning is None or _conversation_closed(con, row[9]):
         return
     shown = ", ".join(changed[:WRITE_CHECK_LIST]) or "ничего"
@@ -1274,7 +1275,9 @@ def _write_check(con: sqlite3.Connection, row: tuple, before: dict | None,
         shown += f" … (+{len(changed) - WRITE_CHECK_LIST})"
     text = (
         f"dispatcher ({AGENT_PREFIX[recipient]}): сверка записи по сообщению "
-        f"{message_id} — {warning}. За время попытки (git status/HEAD) "
+        f"{message_id} — {warning}. "
+        + ("С момента reattach" if partial else "За время попытки")
+        + " (git status/HEAD) "
         f"изменено файлов: {len(changed)}: {shown}. Не верь отчёту на слово:"
         " проверь git status/diff."
     )
@@ -1374,11 +1377,13 @@ def _process_message(con: sqlite3.Connection, message_id: int,
         error_kind = "hung_after_result"
     if run.survivors:
         error_kind = f"{error_kind or 'ok'};survivors={len(run.survivors)}"
+    # Write check first: a finished attempt state means every check of it
+    # is recorded (a reader polling the state never sees a half result).
+    _write_check(con, row, before, args, plan, state, log)
     _finish_attempt(con, message_id, state, run.exit_code, error_kind)
     log.info("worker finished message_id=%s state=%s exit=%s timed_out=%s"
              " hung=%s", message_id, state, run.exit_code, run.timed_out,
              run.hung)
-    _write_check(con, row, before, args, plan, state, log)
     if state in NOTIFY_STATES:
         # Freeze the dialogue first (if any): a broken chain must not keep
         # accepting automatic turns while the human decides what to do.
@@ -1447,6 +1452,9 @@ def _adopt(con: sqlite3.Connection, message_id: int,
     log.info("adopted worker message_id=%s pid=%s processes=%d", message_id,
              oldest["pid"], len(procs))
     plan = _plan(con, row, args, log)
+    # The write check can only start now: what the worker changed before
+    # it was adopted is invisible, so the comparison is a partial one.
+    before = _snapshot(plan, args, log)
     deadline = time.monotonic() + plan.timeout
     timed_out = False
     while wm.tagged(args.db, message_id=message_id):
@@ -1458,6 +1466,7 @@ def _adopt(con: sqlite3.Connection, message_id: int,
             break
         time.sleep(WATCH_SECONDS)
     state = _classify(con, message_id, row[2], 0, timed_out)
+    _write_check(con, row, before, args, plan, state, log, partial=True)
     _finish_attempt(con, message_id, state, None,
                     "reattached" + (";timeout" if timed_out else ""))
     log.info("adopted worker finished message_id=%s state=%s", message_id,

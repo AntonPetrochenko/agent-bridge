@@ -845,6 +845,7 @@ def run(agent: str, db: str, config: str, runtime_dir: str,
         # re-ran it ~50 times a second forever.
         no_attempt = 0
         busy_logged: int | None = None
+        next_busy_check = 0.0
         while True:
             if _is_disabled(rt, agent):
                 _log(rt, f"agent={agent} disabled, exiting (no PID killed)")
@@ -856,7 +857,13 @@ def run(agent: str, db: str, config: str, runtime_dir: str,
             # A worker of this agent that no supervisor of ours waits for
             # (orphan after a timeout, a manual run) still holds the model and
             # the working tree: no second one is started next to it.
-            busy = _busy_with(db, agent)
+            # The /proc scan reads the environment of every own process, so
+            # it runs at most every BUSY_POLL_SECONDS — and right after a
+            # dispatch, when an orphan of that very worker may have stayed.
+            busy = None
+            if time.monotonic() >= next_busy_check:
+                busy = _busy_with(db, agent)
+                next_busy_check = time.monotonic() + BUSY_POLL_SECONDS
             if busy is not None:
                 if busy != busy_logged:
                     _log(rt, f"agent={agent} worker for message={busy} still"
@@ -899,6 +906,7 @@ def run(agent: str, db: str, config: str, runtime_dir: str,
             # on_message about what an outcome means.
             result = _attempt_result(db, mid)
             progress.finished(mid, result, sup_rc, time.time() - started)
+            next_busy_check = 0.0  # leftovers of that worker: look now
             _set_state(rt, agent, "idle")
             if result is None:
                 no_attempt += 1
@@ -1103,9 +1111,17 @@ def status(agent: str, config: str, runtime_dir: str | Path,
 
 
 def _fmt_age(ts: float | None) -> str:
+    """Age of a past timestamp (epoch seconds)."""
     if not isinstance(ts, (int, float)):
         return "?"
-    d = max(0.0, time.time() - float(ts))
+    return _fmt_secs(time.time() - float(ts))
+
+
+def _fmt_secs(seconds: float | None) -> str:
+    """A duration in seconds, as 42s / 7m / 1.5h."""
+    if not isinstance(seconds, (int, float)):
+        return "?"
+    d = max(0.0, float(seconds))
     if d < 90:
         return f"{d:.0f}s"
     if d < 5400:
@@ -1182,17 +1198,16 @@ def _worker_bits(st: dict[str, Any], mid: Any, runtime_dir: str | Path,
             out_st = None
     bits = []
     if out_st:
-        bits.append(f"out {_fmt_age(time.time() - out_st['age_s'])} ago")
+        bits.append(f"out {_fmt_secs(out_st['age_s'])} ago")
     stage = (entry or {}).get("stage")
     age = (entry or {}).get("stage_age_s")
     if stage is None and db is not None:
         hb = _heartbeats(db, [mid]).get(mid)
         if hb:
-            stage, age = hb[0], max(0.0, time.time() - hb[1])
+            stage, age = hb[0], time.time() - hb[1]
     if stage:
         stage = " ".join(str(stage).split())[:80]
-        bits.append(f'stage "{stage}" {_fmt_age(time.time() - (age or 0))}'
-                    " ago")
+        bits.append(f'stage "{stage}" {_fmt_secs(age)} ago')
     return bits
 
 
