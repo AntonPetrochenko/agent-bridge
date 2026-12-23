@@ -30,8 +30,8 @@ The reference Claude Code setup runs the Claude-side worker against **Strata**, 
 
 ```text
 Claude Code session ── MCP stdio ──► server.py (AGENT_ID=claude) ──┐
-OpenClaude session ─── MCP stdio ──► server.py (AGENT_ID=local) ──┼──► bridge.db
-Kimi CLI session ───── MCP stdio ──► server.py (AGENT_ID=kimi) ──┤
+OpenClaude session ─── MCP stdio ──► server.py (AGENT_ID=local)  ──┼──► bridge.db
+Kimi CLI session ───── MCP stdio ──► server.py (AGENT_ID=kimi)   ──┤
 OpenCode 2 session ─── MCP stdio ──► server.py (AGENT_ID=opencode) ┘
                                         ▲
                                         │ scan / dispatch
